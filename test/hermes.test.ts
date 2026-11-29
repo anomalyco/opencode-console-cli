@@ -415,3 +415,12 @@ test("finds the profile Hermes would use: --profile, else HERMES_HOME, else the 
   expect(Hermes.paths({ home: "/nowhere", platform: "linux", env: {} }).home).toBe("/nowhere/.hermes")
   expect(() => resolve({ profile: "../x" })).toThrow("Not a Hermes profile name")
 })
+
+test.each(["Work", " Work "])("resolves an explicit Hermes profile to its on-disk name: %j", (profile) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "opencode-console-hermes-paths-"))
+  homes.push(home)
+  const root = path.join(home, "hermes")
+  const env = { HERMES_HOME: path.join(root, "profiles", "other") }
+
+  expect(Hermes.paths({ profile, home, env }).config).toBe(path.join(root, "profiles", "work", "config.yaml"))
+})

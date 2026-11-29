@@ -66,7 +66,8 @@ export function paths(
       : custom
     : root
   const active = ConsoleStore.read(path.join(root, "active_profile"))?.trim()
-  const profile = input.profile ?? (named ? undefined : active && active !== "default" ? active : undefined)
+  const explicit = input.profile?.trim().toLowerCase()
+  const profile = explicit ?? (named ? undefined : active && active !== "default" ? active : undefined)
   if (profile !== undefined && !PROFILE.test(profile)) throw new Error(`Not a Hermes profile name: ${profile}`)
   const home =
     profile !== undefined
