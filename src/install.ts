@@ -381,10 +381,56 @@ export function hostTarget(
   return [os, arch, baseline ? "baseline" : undefined, musl ? "musl" : undefined].filter(Boolean).join("-")
 }
 
-/** Deletes the copy `install` made, and the one kept for a rollback. */
-export function uninstall(store: ConsoleStore.Info) {
-  rmSync(directory(store), { recursive: true, force: true })
-  rmSync(previousDirectory(store), { recursive: true, force: true })
+/**
+ * Deletes the copy `install` made, and the one kept for a rollback. On Windows, running `--remove` from the installed
+ * executable itself locks `<data>/cli/opencode-console.exe`, so `EPERM`/`EBUSY` on locked entries is tolerated after
+ * removing every unlocked file rather than aborting uninstall.
+ */
+export function uninstall(
+  store: ConsoleStore.Info,
+  input: {
+    readonly platform?: NodeJS.Platform
+    readonly remove?: (target: string, options: { recursive: boolean; force: boolean }) => void
+  } = {},
+) {
+  const platform = input.platform ?? process.platform
+  const remove = input.remove ?? rmSync
+  for (const target of [directory(store), previousDirectory(store)]) {
+    if (!existsSync(target)) continue
+    if (platform === "win32") {
+      removeBestEffort(target, remove)
+      continue
+    }
+    remove(target, { recursive: true, force: true })
+  }
+}
+
+function isWindowsLockError(error: unknown) {
+  const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined
+  return code === "EPERM" || code === "EBUSY"
+}
+
+function removeBestEffort(
+  target: string,
+  remove: (target: string, options: { recursive: boolean; force: boolean }) => void,
+) {
+  try {
+    remove(target, { recursive: true, force: true })
+  } catch (error) {
+    if (!isWindowsLockError(error)) throw error
+    let entries: string[]
+    try {
+      entries = readdirSync(target)
+    } catch (readError) {
+      const code =
+        typeof readError === "object" && readError !== null && "code" in readError ? readError.code : undefined
+      if (code === "ENOTDIR" || code === "ENOENT" || isWindowsLockError(readError)) return
+      throw readError
+    }
+    for (const name of entries) {
+      removeBestEffort(path.join(target, name), remove)
+    }
+  }
 }
 
 function writeReceipt(directory: string, value: Receipt) {
