@@ -162,14 +162,18 @@ const prompted =
 
 const deny = (action: string, resource: string) => ({ action, resource, effect: "deny" })
 
-/** A gateway on this machine that records each request's headers and refuses it. */
+/** A gateway on this machine that records each request's headers, path and model, and refuses it. */
 function gateway() {
   const seen: Headers[] = []
+  const requests: Array<{ readonly path: string; readonly model: unknown }> = []
   const served = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch: (request) => {
+    fetch: async (request) => {
       seen.push(request.headers)
+      const body = await request.json().catch(() => undefined)
+      const model = typeof body === "object" && body !== null && "model" in body ? body.model : undefined
+      requests.push({ path: new URL(request.url).pathname, model })
       return Response.json(
         { type: "error", error: { type: "invalid_request_error", message: "stop" } },
         { status: 400 },
@@ -179,6 +183,7 @@ function gateway() {
   cleanup.push(() => served.stop(true))
   return {
     seen,
+    requests,
     models: {
       "console-acme": {
         models: {
@@ -363,7 +368,15 @@ test("sends a workspace model's requests with the member's token and the headers
     key: served.seen[0]?.get("x-api-key"),
     plugin: served.seen[0]?.get("x-opencode-plugin"),
     session: served.seen[0]?.get("x-opencode-session") === session.sessionId,
-  }).toEqual({ key: "access-1", plugin: `opencode-console/${version}`, session: true })
+    path: served.requests[0]?.path,
+    model: served.requests[0]?.model,
+  }).toEqual({
+    key: "access-1",
+    plugin: `opencode-console/${version}`,
+    session: true,
+    path: "/inference/anthropic/v1/messages",
+    model: "console-acme/claude-haiku-4-5",
+  })
 })
 
 /**
