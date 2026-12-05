@@ -145,6 +145,52 @@ test("deletes the copy on uninstall", () => {
   expect(existsSync(path.join(store.data, "cli"))).toBe(false)
 })
 
+test("tolerates a locked executable on Windows uninstall while removing unlocked files and rollback copies", () => {
+  const store = temporaryStore()
+  const cliDir = CliInstall.directory(store)
+  const prevDir = CliInstall.previousDirectory(store)
+  const locked = path.join(cliDir, "bin", "opencode-console.exe")
+  const sibling = path.join(cliDir, "bin", "unlocked.txt")
+  const receipt = CliInstall.receiptFile(cliDir)
+  mkdirSync(path.dirname(locked), { recursive: true })
+  mkdirSync(prevDir, { recursive: true })
+  writeFileSync(locked, "exe")
+  writeFileSync(sibling, "unlocked")
+  writeFileSync(receipt, "{}")
+  writeFileSync(path.join(prevDir, "old.exe"), "old")
+
+  const lockedRemove = (target: string, options: { recursive: boolean; force: boolean }) => {
+    if (target === locked || locked.startsWith(`${target}${path.sep}`)) {
+      throw Object.assign(new Error(`EPERM: operation not permitted, rm '${target}'`), { code: "EPERM" })
+    }
+    rmSync(target, options)
+  }
+
+  CliInstall.uninstall(store, { platform: "win32", remove: lockedRemove })
+
+  expect(existsSync(locked)).toBe(true)
+  expect(existsSync(sibling)).toBe(false)
+  expect(existsSync(receipt)).toBe(false)
+  expect(existsSync(prevDir)).toBe(false)
+})
+
+test("rethrows non-lock errors on Windows uninstall and EPERM on non-Windows", () => {
+  const store = temporaryStore()
+  const cliDir = CliInstall.directory(store)
+  mkdirSync(cliDir, { recursive: true })
+  writeFileSync(path.join(cliDir, "entry.js"), "")
+
+  const epermRemove = () => {
+    throw Object.assign(new Error("EPERM"), { code: "EPERM" })
+  }
+  const eaccesRemove = () => {
+    throw Object.assign(new Error("EACCES"), { code: "EACCES" })
+  }
+
+  expect(() => CliInstall.uninstall(store, { platform: "linux", remove: epermRemove })).toThrow("EPERM")
+  expect(() => CliInstall.uninstall(store, { platform: "win32", remove: eaccesRemove })).toThrow("EACCES")
+})
+
 test("leaves a receipt for the npm copy, naming the Node that runs it, so it can update itself", () => {
   const store = temporaryStore()
   CliInstall.install(store, { execPath: "/opt/node/bin/node", entry: npxCache({ "index.js": "" }) })
