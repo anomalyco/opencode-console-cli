@@ -193,6 +193,16 @@ test("signs in to OpenClaw's provider for each OpenCode catalog the workspace of
   expect(OpenClaw.signInProviders({})).toEqual([])
 })
 
+test("with --go, signs in to Go's provider only and starts new sessions on Go's strongest model, else its first", () => {
+  const go = { "opencode-go": { models: { "kimi-k3": {}, "glm-5.3": {} } } }
+
+  expect(OpenClaw.signInProviders({ ...workspaceModels, ...go }, true)).toEqual(["opencode-go"])
+  expect(OpenClaw.goModel({ ...workspaceModels, ...go })).toBe("opencode-go/glm-5.3")
+  expect(OpenClaw.goModel({ "opencode-go": { models: { "kimi-k3": {} } } })).toBe("opencode-go/kimi-k3")
+  expect(OpenClaw.goModel({ opencode: workspaceModels.opencode })).toBeUndefined()
+  expect(OpenClaw.setModelCommand("opencode-go/glm-5.3")).toEqual(["models", "set", "opencode-go/glm-5.3"])
+})
+
 test("runs OpenClaw's browser sign-in for the install, setting a starter model only where none is named", () => {
   const paths = OpenClaw.paths({ profile: "work", env: {}, home: "/home/ada" })
 

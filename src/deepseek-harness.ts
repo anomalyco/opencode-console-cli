@@ -125,10 +125,13 @@ export function routes(document: ConsoleClient.ModelsDocument): Record<string, R
   )
 }
 
-/** The model a new DeepSeek Harness session starts on: the newest Claude Sonnet the member may use, else the nearest. */
-export function defaultModel(document: ConsoleClient.ModelsDocument) {
+/**
+ * The model a new DeepSeek Harness session starts on: the newest Claude Sonnet the member may use, else the nearest, or
+ * with `go` (`setup --go`) Go's strongest.
+ */
+export function defaultModel(document: ConsoleClient.ModelsDocument, go = false) {
   const listed = WorkspaceModels.list(document)
-  const picked = WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
+  const picked = go ? WorkspaceModels.go(listed)?.strong : WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
   if (!picked) return undefined
   const route = routes(document)[picked.provider]
   const id = route?.models.find((item) => item.id === picked.id || item.id === `${picked.provider}/${picked.id}`)?.id
@@ -406,6 +409,8 @@ const Manifest = Schema.Struct({
   cli: Schema.optional(Schema.String),
   routes: Schema.optional(Schema.Record(Schema.String, Route)),
   model: Schema.optional(Schema.NullOr(ModelChoice)),
+  /** Set by `setup --go`: new sessions start on a Go model. */
+  go: Schema.optional(Schema.Boolean),
 })
 export type Manifest = typeof Manifest.Type
 
@@ -447,7 +452,12 @@ export interface Applied {
  */
 export const refresh = Effect.fn("DeepSeekHarness.refresh")(function* (
   store: ConsoleStore.Info,
-  setup?: { readonly paths: Paths; readonly plugin: string; readonly harness?: string | undefined },
+  setup?: {
+    readonly paths: Paths
+    readonly plugin: string
+    readonly harness?: string | undefined
+    readonly go?: boolean | undefined
+  },
 ) {
   const previous = manifest(store)
   const base = setup ?? previous
@@ -465,6 +475,7 @@ export const refresh = Effect.fn("DeepSeekHarness.refresh")(function* (
   const reused =
     !setup && previous?.providers === providers && previous.cli === version && previous.routes !== undefined
   const document = reused ? undefined : yield* ConsoleClient.fetchModels(credential)
+  const go = setup ? setup.go === true : previous?.go === true
   const bundles = yield* Skill.fetchChanged(credential, base.paths.skills, skills, previous?.skills ?? {})
   return yield* ConsoleStore.locked(
     store,
@@ -474,7 +485,8 @@ export const refresh = Effect.fn("DeepSeekHarness.refresh")(function* (
         plugin: base.plugin,
         harness: setup ? setup.harness : previous?.harness,
         routes: document ? routes(document) : (previous?.routes ?? {}),
-        model: document ? defaultModel(document) : (previous?.model ?? undefined),
+        model: document ? defaultModel(document, go) : (previous?.model ?? undefined),
+        go,
         servers: WorkspaceSnapshot.servers(snapshot),
         instructions: WorkspaceSnapshot.instructions(snapshot).length,
         skills,
@@ -524,6 +536,7 @@ interface Desired {
   readonly skills: readonly Skill.Info[]
   readonly bundles: readonly Skill.Bundle[]
   readonly providers: string
+  readonly go: boolean
 }
 
 function apply(store: ConsoleStore.Info, desired: Desired): Applied {
@@ -601,6 +614,7 @@ function apply(store: ConsoleStore.Info, desired: Desired): Applied {
         cli: version,
         routes: { ...desired.routes },
         model: desired.model ?? null,
+        ...(desired.go ? { go: true } : {}),
       }),
     ),
   )

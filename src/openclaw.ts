@@ -103,11 +103,23 @@ export const PLUGIN = "opencode-console"
 export const SIGN_IN_PROVIDERS = ["opencode", "opencode-go"] as const
 export type SignInProvider = (typeof SIGN_IN_PROVIDERS)[number]
 
-/** The OpenClaw providers whose catalogs the workspace offers models from, Zen's first. */
-export function signInProviders(document: ConsoleClient.ModelsDocument): SignInProvider[] {
+/**
+ * The OpenClaw providers whose catalogs the workspace offers models from, Zen's first. With `go` (`setup --go`), only
+ * Go's, so OpenClaw never runs on pay-as-you-go models.
+ */
+export function signInProviders(document: ConsoleClient.ModelsDocument, go = false): SignInProvider[] {
   const offered = new Set(WorkspaceModels.list(document).map((model) => model.provider))
-  return SIGN_IN_PROVIDERS.filter((provider) => offered.has(provider))
+  return SIGN_IN_PROVIDERS.filter((provider) => offered.has(provider) && (!go || provider === "opencode-go"))
 }
+
+/** The model `setup --go` starts new sessions on, as OpenClaw names it: Go's strongest, or undefined without Go. */
+export function goModel(document: ConsoleClient.ModelsDocument) {
+  const picked = WorkspaceModels.go(WorkspaceModels.list(document))?.strong
+  return picked && `opencode-go/${picked.id}`
+}
+
+/** The `openclaw` arguments that start new sessions on `model` (`agents.defaults.model.primary`). */
+export const setModelCommand = (model: string) => ["models", "set", model]
 
 /**
  * The `openclaw` arguments and environment that sign this install in to one provider with OpenCode Console in the

@@ -52,6 +52,17 @@ npx @opencode/console setup codex
 Setup writes Codex's `~/.codex/config.toml` and `hooks.json` (or those in `CODEX_HOME`) and approves its policy hooks,
 so Codex runs them without asking in `/hooks`.
 
+## Use only OpenCode Go models
+
+```sh
+npx @opencode/console setup claude-code --go
+```
+
+With an OpenCode Go subscription, `--go` starts every agent on Go's models instead of pay-as-you-go ones: in Claude
+Code, the main model and `opus` are GLM-5.3, `sonnet` Kimi K3.1 Pro and `haiku` (background work) DeepSeek V4.1 Flash;
+Codex, Pi, Hermes, DeepSeek Harness and OpenClaw start on GLM-5.3, and OpenClaw signs in to Go's provider only. Setup
+stops if the workspace gives you no Go models. Run setup without `--go` to go back to the default models.
+
 ## Keep your own Claude or ChatGPT sign-in
 
 ```sh

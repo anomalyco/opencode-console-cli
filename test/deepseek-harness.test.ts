@@ -115,6 +115,29 @@ test("starts new sessions on the newest Claude Sonnet, by the ID its route serve
   ).toEqual({ provider: "console-acme", model: "console-acme/claude-sonnet-4-6" })
 })
 
+test("with --go, starts new sessions on Go's strongest model, else Go's first, and none without Go", () => {
+  const document = {
+    opencode: { models: { "claude-sonnet-4-6": entry("claude-sonnet-4-6") } },
+    "opencode-go": {
+      models: { "glm-5.4": entry("glm-5.4"), "glm-5.3": entry("glm-5.3") },
+    },
+  }
+  expect(DeepSeekHarness.defaultModel(document, true)).toEqual({
+    provider: "opencode-go",
+    model: "glm-5.3",
+  })
+  expect(
+    DeepSeekHarness.defaultModel(
+      {
+        ...document,
+        "opencode-go": { models: { "glm-5.4": entry("glm-5.4") } },
+      },
+      true,
+    ),
+  ).toEqual({ provider: "opencode-go", model: "glm-5.4" })
+  expect(DeepSeekHarness.defaultModel({ opencode: document.opencode }, true)).toBeUndefined()
+})
+
 const where = (fields: Partial<DeepSeekHarness.Where> = {}): DeepSeekHarness.Where => ({
   directory: "/work/app",
   cwd: "/work/app/src",
@@ -153,6 +176,25 @@ test("checks every file a patch adds, updates, moves or deletes as an edit", asy
       resources: ["/work/app/src/a.ts", "/work/app/src/b.ts", "/work/app/c.ts"],
       directory: "/work/app",
     },
+  ])
+})
+
+test("with --go, starts new sessions on a Go model and keeps it through syncs", async () => {
+  const dsh = member({
+    models: {
+      opencode: { models: { "claude-sonnet-4-6": entry("claude-sonnet-4-6") } },
+      "opencode-go": {
+        models: { "glm-5.4": entry("glm-5.4"), "glm-5.3": entry("glm-5.3") },
+      },
+    },
+  })
+
+  const setup = await dsh.go()
+  const synced = await dsh.sync()
+
+  expect([setup?.model, synced?.model]).toEqual([
+    { provider: "opencode-go", model: "glm-5.3" },
+    { provider: "opencode-go", model: "glm-5.3" },
   ])
 })
 
@@ -278,6 +320,9 @@ function member(
     store,
     paths,
     run: () => synced(DeepSeekHarness.refresh(store, { paths, plugin, harness: "deepseek-harness/0.2.2-rc.1" })),
+    /** Setup with `--go`. */
+    go: () =>
+      synced(DeepSeekHarness.refresh(store, { paths, plugin, harness: "deepseek-harness/0.2.2-rc.1", go: true })),
     sync: () => synced(DeepSeekHarness.refresh(store)),
     remove: () => DeepSeekHarness.remove(store),
     patch: () => readFileSync(paths.patch, "utf8"),
