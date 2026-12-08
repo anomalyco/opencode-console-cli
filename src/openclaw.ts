@@ -179,9 +179,14 @@ export function signedIn(stdout: string) {
 
 /** Whether the install's `openclaw.json` names a model new sessions start on. */
 export function hasDefaultModel(paths: Paths) {
+  return defaultModel(paths) !== undefined
+}
+
+/** The model the install's `openclaw.json` starts new sessions on (`agents.defaults.model`), if it names one. */
+export function defaultModel(paths: Paths) {
   const model = valueAt(readConfig(paths.config).value, ["agents", "defaults", "model"])
   const primary = typeof model === "string" ? model : valueAt(model, ["primary"])
-  return typeof primary === "string" && primary.trim() !== ""
+  return typeof primary === "string" && primary.trim() !== "" ? primary.trim() : undefined
 }
 
 /** Where setup writes one install's plugin and workspace skills, keyed by its `openclaw.json`. */

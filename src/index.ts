@@ -615,6 +615,8 @@ async function setup() {
     const { DeepSeekHarness } = await import("./deepseek-harness")
     const { Hermes } = await import("./hermes")
     const { OpenClaw } = await import("./openclaw")
+    // OpenClaw's own sign-in, which `setup` and `setup --go` may have set the default model with, outlives removal.
+    const openclawModel = openclaw ? OpenClaw.defaultModel(OpenClaw.paths({ profile: flag("profile") })) : undefined
     const removed = await Effect.runPromise(
       ConsoleStore.locked(
         store,
@@ -649,6 +651,10 @@ async function setup() {
         ? `Removed OpenCode Console from ${name} and restored its settings. You're still signed in; \`npx @opencode/console logout\` signs out.\n${openclaw ? "OpenClaw keeps its own sign-in to OpenCode Console, and any OpenCode provider plugin it installed; `openclaw models auth logout <profile>` signs it out (`openclaw models auth list` names them).\n" : ""}`
         : `${name} wasn't set up with OpenCode Console\n`,
     )
+    if (removed && openclawModel && /^opencode(-go)?\//.test(openclawModel))
+      process.stdout.write(
+        `OpenClaw still starts new sessions on ${openclawModel}; pick another with \`openclaw models set <provider/model>\`.\n`,
+      )
     return 0
   }
   // From npm, setup installs the release binary for this computer and hands over to it, so hooks start fast, don't
@@ -693,7 +699,11 @@ async function setup() {
     return 1
   }
   if (go && !(await withConsole((await import("./workspace-models")).WorkspaceModels.hasGo(store)))) {
-    process.stderr.write("This workspace has no OpenCode Go models for you. Subscribe to Go, or drop --go.\n")
+    process.stderr.write(
+      (await setUpWithGo(store, target))
+        ? "OpenCode Go isn't available for this workspace anymore; run setup without --go to use other models.\n"
+        : "This workspace has no OpenCode Go models for you. Subscribe to Go, or drop --go.\n",
+    )
     return 1
   }
   const { Effect } = await import("effect")
@@ -1125,6 +1135,17 @@ async function setupOpenClaw(
     `\nOpenClaw loads plugins when its Gateway starts, so restart a running one with ${printed(["gateway", "restart"])}.\n`,
   )
   return 0
+}
+
+/** Whether the agent's last setup used `--go`, as its record says; Pi and OpenClaw keep no record of it. */
+async function setUpWithGo(store: ConsoleStore.Info, target: string) {
+  if (target === "claude-code") return (await import("./claude-code")).ClaudeCode.manifest(store)?.go === true
+  if (target === "codex") return (await import("./codex")).Codex.manifest(store)?.go === true
+  if (target === "deepseek-harness")
+    return (await import("./deepseek-harness")).DeepSeekHarness.manifest(store)?.go === true
+  if (target !== "hermes") return false
+  const { Hermes } = await import("./hermes")
+  return Hermes.manifest(store)?.profiles[Hermes.paths({ profile: flag("profile") }).home]?.go === true
 }
 
 /**

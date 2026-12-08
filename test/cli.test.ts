@@ -646,13 +646,21 @@ describe("setup claude-code", () => {
   test("--go starts Claude Code on Go's models, and refuses a workspace without Go", async () => {
     const { root } = home()
     const api = (base: string) => ({ api: { anthropic: { base_url: `http://127.0.0.1/inference/${base}/v1` } } })
+    // Whether the workspace still has Go, which a later run takes away.
+    const subscription = { go: true }
     const goModels = () =>
       Response.json({
         opencode: { models: { "claude-opus-5-5": api("anthropic") } },
-        "opencode-go": {
-          name: "OpenCode Go",
-          models: Object.fromEntries(["glm-5.3", "kimi-k3.1-pro", "deepseek-v4.1-flash"].map((id) => [id, api("go")])),
-        },
+        ...(subscription.go
+          ? {
+              "opencode-go": {
+                name: "OpenCode Go",
+                models: Object.fromEntries(
+                  ["glm-5.3", "kimi-k3.1-pro", "deepseek-v4.1-flash"].map((id) => [id, api("go")]),
+                ),
+              },
+            }
+          : {}),
       })
     const env = isolated(root)
     await cli(root, ["login", "--server", serve({ config: () => Response.json(gateway), models: goModels }).url], {
@@ -668,6 +676,14 @@ describe("setup claude-code", () => {
     )
     expect(setup.stdout).toContain("opus is opencode-go/glm-5.3, sonnet opencode-go/kimi-k3.1-pro, haiku opencode-go/")
     expect(settings.env.ANTHROPIC_MODEL).toBe("opencode-go/glm-5.3")
+
+    subscription.go = false
+    const lapsed = await cli(root, ["setup", "claude-code", "--go"], { env })
+
+    expect([lapsed.code, lapsed.stderr]).toEqual([
+      1,
+      "OpenCode Go isn't available for this workspace anymore; run setup without --go to use other models.\n",
+    ])
 
     const { root: other } = home()
     const otherEnv = isolated(other)
@@ -1334,6 +1350,16 @@ describe("setup openclaw", () => {
     const calls = readFileSync(log, "utf8")
     expect(calls).toContain("models set opencode-go/kimi-k3")
     expect(calls).not.toContain("--provider opencode ")
+
+    // Stands in for `models set`, which the fake OpenClaw doesn't write.
+    const config = path.join(env.OPENCLAW_STATE_DIR, "openclaw.json")
+    const written = JSON.parse(readFileSync(config, "utf8"))
+    writeFileSync(config, JSON.stringify({ ...written, agents: { defaults: { model: "opencode-go/kimi-k3" } } }))
+    const removed = await cli(root, ["setup", "openclaw", "--remove"], { env })
+
+    expect(removed.stdout).toContain(
+      "OpenClaw still starts new sessions on opencode-go/kimi-k3; pick another with `openclaw models set <provider/model>`.",
+    )
   })
 
   test("with --go and OpenClaw not on PATH, names only Go's sign-in and the command that picks Go's model", async () => {
