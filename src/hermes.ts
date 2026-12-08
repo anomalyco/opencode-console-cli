@@ -111,12 +111,13 @@ export type Provider = typeof Provider.Type
  * The chat models the member may use, by gateway ID (OpenCode's by their own IDs, then `opencode-go/<id>`, then
  * `console-<slug>/<id>`), all on the gateway's `/openai/v1`, which routes every one, and the newest Claude Sonnet as the
  * default (else the nearest family, else the first model). Undefined without any. Hermes ships the OpenAI SDK with
- * every install and Anthropic's only as an extra, so Responses is the protocol every Hermes can speak.
+ * every install and Anthropic's only as an extra, so Responses is the protocol every Hermes can speak. With `go`
+ * (`setup --go`), Go's strongest model is the default, and there's none without Go's.
  */
-export function provider(document: ConsoleClient.ModelsDocument): Provider | undefined {
+export function provider(document: ConsoleClient.ModelsDocument, go = false): Provider | undefined {
   const listed = WorkspaceModels.list(document)
   const root = WorkspaceModels.inferenceRoot(listed)
-  const picked = WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
+  const picked = go ? WorkspaceModels.go(listed)?.strong : WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
   if (root === undefined || picked === undefined) return undefined
   const id = (model: WorkspaceModels.Listed) =>
     model.provider === "opencode" ? model.id : `${model.provider}/${model.id}`
@@ -190,6 +191,8 @@ const Profile = Schema.Struct({
   providers: Schema.optional(Schema.String),
   models: Schema.optional(Schema.NullOr(Provider)),
   keepProvider: Schema.optional(Schema.Boolean),
+  /** Set by `setup --go`: new sessions start on a Go model. */
+  go: Schema.optional(Schema.Boolean),
 })
 type Profile = typeof Profile.Type
 
@@ -261,6 +264,7 @@ export const refresh = Effect.fn("Hermes.refresh")(function* (
     readonly environment: Readonly<Record<string, string>>
     readonly harness?: string | undefined
     readonly keepProvider?: boolean | undefined
+    readonly go?: boolean | undefined
   },
   harness?: string,
 ) {
@@ -277,13 +281,14 @@ export const refresh = Effect.fn("Hermes.refresh")(function* (
     .digest("hex")
   const keep = (previous: Profile | undefined) =>
     setup ? setup.keepProvider === true : previous?.keepProvider === true
+  const go = (previous: Profile | undefined) => (setup ? setup.go === true : previous?.go === true)
   // A background sync reuses the models setup last made while the config's providers are unchanged.
-  const fetched = targets.every(
+  const document = targets.every(
     ({ previous }) =>
       keep(previous) || (!setup && previous?.providers === fingerprint && previous.models !== undefined),
   )
     ? undefined
-    : provider(yield* ConsoleClient.fetchModels(credential))
+    : yield* ConsoleClient.fetchModels(credential)
   const skills = WorkspaceSnapshot.skills(snapshot)
   // A profile setup can't update, such as one whose config.yaml it can't read, leaves the rest to update; the first
   // failure is still the sync's.
@@ -295,7 +300,11 @@ export const refresh = Effect.fn("Hermes.refresh")(function* (
         const keepProvider = keep(previous)
         const models = keepProvider
           ? undefined
-          : (fetched ?? (previous?.providers === fingerprint ? (previous.models ?? undefined) : undefined))
+          : document
+            ? provider(document, go(previous))
+            : previous?.providers === fingerprint
+              ? (previous.models ?? undefined)
+              : undefined
         return yield* ConsoleStore.locked(
           store,
           Effect.sync(() =>
@@ -312,6 +321,7 @@ export const refresh = Effect.fn("Hermes.refresh")(function* (
               directory,
               providers: fingerprint,
               keepProvider,
+              go: go(previous),
               explicit: setup !== undefined,
             }),
           ),
@@ -372,6 +382,7 @@ interface Desired {
   readonly directory: string
   readonly providers: string
   readonly keepProvider: boolean
+  readonly go: boolean
   /** Setup run by the member, which sets every key again; a background sync leaves keys the member changed. */
   readonly explicit: boolean
 }
@@ -486,6 +497,7 @@ function apply(store: ConsoleStore.Info, desired: Desired): Applied | undefined 
     providers: desired.providers,
     models: desired.models ?? null,
     ...(desired.keepProvider ? { keepProvider: true } : {}),
+    ...(desired.go ? { go: true } : {}),
   })
   ConsoleStore.write(
     manifestFile(store),

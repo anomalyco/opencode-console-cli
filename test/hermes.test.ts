@@ -80,9 +80,16 @@ function member(
   const paths = Hermes.paths({ env: {}, home, platform: "linux" })
   const synced = <A, E>(refresh: Effect.Effect<A, E, HttpClient.HttpClient>) =>
     Effect.runPromise(WorkspaceSync.sync(store, { force: true }).pipe(Effect.andThen(refresh), against(console)))
-  const setup = (target = paths, keepProvider = false) =>
+  const setup = (target = paths, keepProvider = false, go = false) =>
     synced(
-      Hermes.refresh(store, { paths: target, command, environment: {}, harness: "HermesAgent/0.23.0", keepProvider }),
+      Hermes.refresh(store, {
+        paths: target,
+        command,
+        environment: {},
+        harness: "HermesAgent/0.23.0",
+        keepProvider,
+        go,
+      }),
     )
   return {
     store,
@@ -90,6 +97,8 @@ function member(
     paths,
     run: () => setup(),
     keep: () => setup(paths, true),
+    /** Setup with `--go`. */
+    go: () => setup(paths, false, true),
     setup,
     sync: (harness?: string) => synced(Hermes.refresh(store, undefined, harness)),
     remove: (target = paths) => Hermes.remove(store, target.home),
@@ -166,6 +175,19 @@ test("finds hooks off when the plugin's files are gone", async () => {
   rmSync(hermes.paths.plugin, { recursive: true })
 
   expect(hooksOff(hermes)?.reason).toBe(`the opencode-console plugin isn't enabled in ${hermes.paths.config}`)
+})
+
+test("with --go, starts on a Go model, keeps it through syncs, and setup without --go takes it back", async () => {
+  const hermes = member()
+
+  await hermes.go()
+  await hermes.sync()
+
+  expect(yaml(hermes.paths.config).model.default).toBe("opencode-go/kimi-k2.5")
+
+  await hermes.run()
+
+  expect(yaml(hermes.paths.config).model.default).toBe("claude-sonnet-4-6")
 })
 
 test("sends model requests to the gateway's Responses API with a token minted for each, starting on Claude Sonnet", async () => {

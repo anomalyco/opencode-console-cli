@@ -24,6 +24,7 @@ const parsed = parseArgs({
     quiet: { type: "boolean" },
     remove: { type: "boolean" },
     "keep-provider": { type: "boolean" },
+    go: { type: "boolean" },
     profile: { type: "string" },
     listen: { type: "boolean" },
     "next-prompt": { type: "boolean" },
@@ -571,13 +572,14 @@ async function setup() {
   const target = parsed.positionals[1]
   if (!target || !AGENTS.includes(target)) {
     process.stderr.write(
-      `Usage: opencode-console setup <${AGENTS.join("|")}> [--keep-provider] [--profile <name>] [--remove]\n`,
+      `Usage: opencode-console setup <${AGENTS.join("|")}> [--go|--keep-provider] [--profile <name>] [--remove]\n`,
     )
     return 1
   }
   const keepProvider = flags["keep-provider"] === true
-  if (keepProvider && !VENDOR_SIGN_IN.includes(target)) {
-    process.stderr.write("--keep-provider works with claude-code, codex, hermes and openclaw\n")
+  const go = flags.go === true
+  if (keepProvider && (go || !VENDOR_SIGN_IN.includes(target))) {
+    process.stderr.write("--keep-provider works with claude-code, codex, hermes and openclaw, and not with --go\n")
     return 1
   }
   const pi = target === "pi"
@@ -613,6 +615,8 @@ async function setup() {
     const { DeepSeekHarness } = await import("./deepseek-harness")
     const { Hermes } = await import("./hermes")
     const { OpenClaw } = await import("./openclaw")
+    // OpenClaw's own sign-in, which `setup` and `setup --go` may have set the default model with, outlives removal.
+    const openclawModel = openclaw ? OpenClaw.defaultModel(OpenClaw.paths({ profile: flag("profile") })) : undefined
     const removed = await Effect.runPromise(
       ConsoleStore.locked(
         store,
@@ -647,6 +651,10 @@ async function setup() {
         ? `Removed OpenCode Console from ${name} and restored its settings. You're still signed in; \`npx @opencode/console logout\` signs out.\n${openclaw ? "OpenClaw keeps its own sign-in to OpenCode Console, and any OpenCode provider plugin it installed; `openclaw models auth logout <profile>` signs it out (`openclaw models auth list` names them).\n" : ""}`
         : `${name} wasn't set up with OpenCode Console\n`,
     )
+    if (removed && openclawModel && /^opencode(-go)?\//.test(openclawModel))
+      process.stdout.write(
+        `OpenClaw still starts new sessions on ${openclawModel}; pick another with \`openclaw models set <provider/model>\`.\n`,
+      )
     return 0
   }
   // From npm, setup installs the release binary for this computer and hands over to it, so hooks start fast, don't
@@ -690,6 +698,14 @@ async function setup() {
     )
     return 1
   }
+  if (go && !(await withConsole((await import("./workspace-models")).WorkspaceModels.hasGo(store)))) {
+    process.stderr.write(
+      (await setUpWithGo(store, target))
+        ? "OpenCode Go isn't available for this workspace anymore; run setup without --go to use other models.\n"
+        : "This workspace has no OpenCode Go models for you. Subscribe to Go, or drop --go.\n",
+    )
+    return 1
+  }
   const { Effect } = await import("effect")
   const command = await Effect.runPromise(
     ConsoleStore.locked(
@@ -710,9 +726,9 @@ async function setup() {
   AutoUpdate.update(store, ({ etag: _etag, ...state }) => state)
   // Agents set up before by a copy of another shape, such as the Node bundle this binary replaced, run this one now.
   if (CliInstall.retarget(store, command).length > 0) await refreshAgents(store, true)
-  if (codex) return setupCodex(store, command, synced.snapshot, agent, keepProvider)
-  if (hermes) return setupHermes(store, command, synced.snapshot, agent, keepProvider)
-  if (openclaw) return setupOpenClaw(store, command, synced.snapshot, agent, keepProvider)
+  if (codex) return setupCodex(store, command, synced.snapshot, agent, { keepProvider, go })
+  if (hermes) return setupHermes(store, command, synced.snapshot, agent, { keepProvider, go })
+  if (openclaw) return setupOpenClaw(store, command, synced.snapshot, agent, { keepProvider, go })
   if (dsh) {
     const { DeepSeekHarness } = await import("./deepseek-harness")
     // The plugin sits beside the entry: the `dsh-plugin.js` the binary wrote or the npm bundle has, which DeepSeek
@@ -723,13 +739,14 @@ async function setup() {
         paths: DeepSeekHarness.paths(),
         plugin: path.join(path.dirname(entry), `dsh-plugin${compiled() ? ".js" : path.extname(entry)}`),
         ...(harness ? { harness } : {}),
+        go,
       }),
     )
     return applied ? reportDsh(applied, synced.snapshot, agent) : 1
   }
   return pi
     ? setupPi(store, command, synced.snapshot, agent)
-    : setupClaude(store, command, synced.snapshot, agent, keepProvider)
+    : setupClaude(store, command, synced.snapshot, agent, { keepProvider, go })
 }
 
 async function reportDsh(
@@ -769,7 +786,7 @@ async function setupClaude(
   command: readonly string[],
   snapshot: WorkspaceSnapshot.Info,
   claude: string | undefined,
-  keepProvider: boolean,
+  models: { readonly keepProvider: boolean; readonly go: boolean },
 ) {
   const { ClaudeCode } = await import("./claude-code")
   const { WorkspaceSnapshot } = await import("./snapshot")
@@ -779,7 +796,7 @@ async function setupClaude(
       paths: ClaudeCode.paths(),
       command,
       harness: claude ? `claude-cli/${claude}` : undefined,
-      keepProvider,
+      ...models,
     }),
   )
   if (!applied) {
@@ -846,7 +863,7 @@ async function setupPi(
   const extension = path.join(path.dirname(entry), `pi-extension${compiled() ? ".js" : path.extname(entry)}`)
   const session = InProcess.session({ store, ...(harness ? { harness } : {}) })
   const document = await Pi.models(session)
-  const model = document && Pi.defaultModel(document)
+  const model = document && Pi.defaultModel(document, flags.go === true)
   // Pi downloads the workspace's skills again when it starts, so a failure here doesn't stop setup.
   await Pi.skills(session).catch((error: unknown) => {
     process.stderr.write(
@@ -892,7 +909,7 @@ async function setupCodex(
   command: readonly string[],
   snapshot: WorkspaceSnapshot.Info,
   agent: string | undefined,
-  keepProvider: boolean,
+  models: { readonly keepProvider: boolean; readonly go: boolean },
 ) {
   const { Codex } = await import("./codex")
   const { WorkspaceSnapshot } = await import("./snapshot")
@@ -909,7 +926,7 @@ async function setupCodex(
       command,
       harness: agent ? `codex_cli_rs/${agent}` : undefined,
       environment,
-      keepProvider,
+      ...models,
     }),
   )
   if (!applied) {
@@ -965,7 +982,7 @@ async function setupHermes(
   command: readonly string[],
   snapshot: WorkspaceSnapshot.Info,
   agent: string | undefined,
-  keepProvider: boolean,
+  models: { readonly keepProvider: boolean; readonly go: boolean },
 ) {
   const { Hermes } = await import("./hermes")
   const { WorkspaceSnapshot } = await import("./snapshot")
@@ -983,7 +1000,7 @@ async function setupHermes(
       command,
       environment,
       harness: agent ? `HermesAgent/${agent}` : undefined,
-      keepProvider,
+      ...models,
     }),
   )
   if (!applied) {
@@ -1033,9 +1050,10 @@ async function setupOpenClaw(
   command: readonly string[],
   snapshot: WorkspaceSnapshot.Info,
   agent: string | undefined,
-  keepProvider: boolean,
+  models: { readonly keepProvider: boolean; readonly go: boolean },
 ) {
   const { OpenClaw } = await import("./openclaw")
+  const keepProvider = models.keepProvider
   const { WorkspaceSnapshot } = await import("./snapshot")
   // The Gateway runs the plugin's commands in its own environment, often a service's, so they're given where the
   // sign-in is and which Console it's for. `OPENCODE_API_KEY` is a secret and never goes in OpenClaw's files.
@@ -1057,7 +1075,10 @@ async function setupOpenClaw(
     process.stderr.write("Couldn't read the workspace config. Run setup again.\n")
     return 1
   }
-  const providers = keepProvider ? [] : await openclawProviders(store)
+  const offered = keepProvider ? undefined : await openclawModels(store, models.go)
+  const providers = offered?.providers ?? []
+  // With --go, new sessions start on Go's model, whatever the install named before; the sign-in doesn't set one.
+  const goModel = offered?.goModel
   const workspace = snapshot.organization ?? "your workspace"
   process.stdout.write(
     `${[
@@ -1067,7 +1088,7 @@ async function setupOpenClaw(
       keepProvider
         ? "  Models     OpenClaw keeps its own providers and models"
         : providers.length > 0
-          ? `  Models     OpenClaw's ${providers.join(" and ")} provider${providers.length > 1 ? "s" : ""}, through its own sign-in to OpenCode Console`
+          ? `  Models     OpenClaw's ${providers.join(" and ")} provider${providers.length > 1 ? "s" : ""}, through its own sign-in to OpenCode Console${goModel ? `; new sessions start on ${goModel}` : ""}`
           : "  Models     none from the workspace's OpenCode catalogs, so OpenClaw keeps its own providers",
       `  Policies   ${count(WorkspaceSnapshot.policies(snapshot)?.length ?? 0, "rule", "rules")}, checked before every tool call, in chat, channels and cron alike`,
       ...(applied.servers.length > 0 ? [`  MCP        ${applied.servers.join(", ")}`] : []),
@@ -1086,10 +1107,10 @@ async function setupOpenClaw(
     process.stderr.write(
       "\nSetup used OPENCODE_API_KEY. OpenClaw's Gateway gets it only from its own environment, often a service's; started without it, it has no workspace MCP servers, and its tool calls go unchecked. Run `npx @opencode/console login` so it uses your sign-in instead.\n",
     )
-  const failed = agent ? await signInOpenClaw(paths, providers) : providers
+  const failed = agent ? await signInOpenClaw(paths, providers, goModel === undefined) : providers
   if (!agent) process.stderr.write("\nOpenClaw isn't on your PATH yet; this applies once it's installed.\n")
   // The first sign-in run sets the model new sessions start on, as setup's own would, when the install names none.
-  const starter = failed.length > 0 && !OpenClaw.hasDefaultModel(paths)
+  const starter = failed.length > 0 && goModel === undefined && !OpenClaw.hasDefaultModel(paths)
   if (failed.length > 0)
     process.stderr.write(
       `\nSign OpenClaw in to OpenCode Console with:\n${failed
@@ -1103,14 +1124,35 @@ async function setupOpenClaw(
           "\n",
         )}\nOpenClaw before 2026.11.7 has no browser sign-in for OpenCode; it takes an API key instead: ${printed(["models", "auth", "paste-api-key", "--provider", ...failed.slice(0, 1)])}\n`,
     )
+  if (
+    goModel &&
+    (failed.length > 0 || !agent || runOpenClaw(OpenClaw.setModelCommand(goModel), paths, "pipe").status !== 0)
+  )
+    process.stderr.write(
+      `\nThen start new sessions on OpenCode Go with: ${printed(OpenClaw.setModelCommand(goModel))}\n`,
+    )
   process.stdout.write(
     `\nOpenClaw loads plugins when its Gateway starts, so restart a running one with ${printed(["gateway", "restart"])}.\n`,
   )
   return 0
 }
 
-/** The OpenClaw providers whose catalogs the workspace offers models from; none when the models can't be read. */
-async function openclawProviders(store: ConsoleStore.Info) {
+/** Whether the agent's last setup used `--go`, as its record says; Pi and OpenClaw keep no record of it. */
+async function setUpWithGo(store: ConsoleStore.Info, target: string) {
+  if (target === "claude-code") return (await import("./claude-code")).ClaudeCode.manifest(store)?.go === true
+  if (target === "codex") return (await import("./codex")).Codex.manifest(store)?.go === true
+  if (target === "deepseek-harness")
+    return (await import("./deepseek-harness")).DeepSeekHarness.manifest(store)?.go === true
+  if (target !== "hermes") return false
+  const { Hermes } = await import("./hermes")
+  return Hermes.manifest(store)?.profiles[Hermes.paths({ profile: flag("profile") }).home]?.go === true
+}
+
+/**
+ * The OpenClaw providers whose catalogs the workspace offers models from, and with `go` the Go model new sessions start
+ * on; none when the models can't be read.
+ */
+async function openclawModels(store: ConsoleStore.Info, go: boolean) {
   const { OpenClaw } = await import("./openclaw")
   const { ConsoleClient } = await import("./console-client")
   const { ConsoleCredentials } = await import("./credentials")
@@ -1121,15 +1163,17 @@ async function openclawProviders(store: ConsoleStore.Info) {
       return credential ? yield* ConsoleClient.fetchModels(credential) : undefined
     }),
   ).catch(() => undefined)
-  return document ? OpenClaw.signInProviders(document) : []
+  return document
+    ? { providers: OpenClaw.signInProviders(document, go), goModel: go ? OpenClaw.goModel(document) : undefined }
+    : undefined
 }
 
 /**
  * Signs the install in to each provider it isn't signed in to yet, with OpenClaw's own browser sign-in, which shows its
- * code and waits for the member to approve it. Only the first sign-in sets the model new sessions start on, and only
- * when the install names none. Returns the providers left to sign in: all of them without a terminal to approve in.
+ * code and waits for the member to approve it. With `starter`, the first sign-in sets the model new sessions start on,
+ * only when the install names none. Returns the providers left to sign in: all of them without a terminal to approve in.
  */
-async function signInOpenClaw(paths: OpenClaw.Paths, providers: readonly OpenClaw.SignInProvider[]) {
+async function signInOpenClaw(paths: OpenClaw.Paths, providers: readonly OpenClaw.SignInProvider[], starter: boolean) {
   const { OpenClaw } = await import("./openclaw")
   const pending = providers.filter((provider) => {
     const listed = runOpenClaw(OpenClaw.signInListCommand(provider), paths, "pipe")
@@ -1142,7 +1186,7 @@ async function signInOpenClaw(paths: OpenClaw.Paths, providers: readonly OpenCla
       if (runOpenClaw(OpenClaw.pluginInstallCommand(provider), paths, "inherit").status !== 0) return true
     }
     process.stdout.write(`\nSigning OpenClaw in to OpenCode Console for ${provider}…\n`)
-    const { args } = OpenClaw.signInCommand(paths, provider, !OpenClaw.hasDefaultModel(paths))
+    const { args } = OpenClaw.signInCommand(paths, provider, starter && !OpenClaw.hasDefaultModel(paths))
     return runOpenClaw(args, paths, "inherit").status !== 0
   })
 }
@@ -1824,9 +1868,10 @@ Commands:
                           Delete an artifact you shared (owners and admins can delete any)
   setup <claude-code|pi|codex|deepseek-harness|hermes|openclaw>
                           Sign in if needed and set up Claude Code, Pi, Codex, DeepSeek Harness,
-                          Hermes Agent or OpenClaw to use the workspace (--remove undoes it). With
-                          --keep-provider, Claude Code, Codex, Hermes or OpenClaw keeps its own
-                          sign-in and models; --profile <name> picks a Hermes or OpenClaw profile
+                          Hermes Agent or OpenClaw to use the workspace (--remove undoes it). --go
+                          starts every agent on OpenCode Go models; with --keep-provider, Claude
+                          Code, Codex, Hermes or OpenClaw keeps its own sign-in and models;
+                          --profile <name> picks a Hermes or OpenClaw profile
   login [--server <url>]  Sign in to OpenCode Console and pick a workspace
   logout                  Sign out and remove the stored workspace config
   status [--json]         Show the sign-in, workspace and config
