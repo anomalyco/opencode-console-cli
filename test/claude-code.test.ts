@@ -410,6 +410,14 @@ test("with --go, points opus and sonnet at Go's strongest models and haiku at it
   })
 })
 
+test("with --go, /model says which Go models need the Global region", () => {
+  const options = ClaudeCode.models(goWorkspace, true)?.options
+  expect(options?.find((option) => option.model === "opencode-go/deepseek-v4.1-flash")?.description).toBe(
+    "OpenCode Go · needs Global region",
+  )
+  expect(options?.find((option) => option.model === "opencode-go/glm-5.3")?.description).toBe("OpenCode Go")
+})
+
 test("with --go, /model lists Go's models alone, those that need the Global region too", () => {
   expect(ClaudeCode.models(goWorkspace, true)?.options.map((option) => option.model)).toEqual([
     "opencode-go/glm-5.4",

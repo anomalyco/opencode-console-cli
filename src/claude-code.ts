@@ -81,11 +81,17 @@ export function models(document: ConsoleClient.ModelsDocument, go = false): Mode
   return {
     baseURL: `${root}/anthropic`,
     // With `go`, the picker lists Go's models alone, those that need the Global region too.
-    options: (picks ? WorkspaceModels.goModels(listed) : listed).map((model) => ({
-      model: gatewayID(model),
-      label: SettingsFile.text(model.entry.name) ?? model.id,
-      ...(model.provider === "opencode" || model.providerName === undefined ? {} : { description: model.providerName }),
-    })),
+    options: (picks ? WorkspaceModels.goModels(listed) : listed).map((model) => {
+      const description = [
+        model.provider === "opencode" ? undefined : model.providerName,
+        picks && WorkspaceModels.GO_NEEDS_GLOBAL.includes(model.id) ? "needs Global region" : undefined,
+      ].filter((part) => part !== undefined)
+      return {
+        model: gatewayID(model),
+        label: SettingsFile.text(model.entry.name) ?? model.id,
+        ...(description.length === 0 ? {} : { description: description.join(" · ") }),
+      }
+    }),
     tiers: picks
       ? { opus: gatewayID(picks.strong), sonnet: gatewayID(picks.second), haiku: gatewayID(picks.fast) }
       : {

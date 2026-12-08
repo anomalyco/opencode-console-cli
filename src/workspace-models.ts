@@ -85,10 +85,17 @@ export const GO_FAST = ["hy4-flash"]
 
 /**
  * Go models hosted outside Europe and the United States, which the gateway refuses a workspace whose privacy settings
- * don't allow the Global region (the default). A copy of Console's built-in list, `globalRegionDefaults` in
- * opencode-console's packages/schema/src/model-compliance.ts; the gateway's registry can flag more.
+ * don't allow the Global region (the default): Console's built-in list, `globalRegionDefaults` in opencode-console's
+ * packages/schema/src/model-compliance.ts, and the models the live registry flags `globalRegion` (revision 2831).
  */
-export const GO_NEEDS_GLOBAL = ["deepseek-v4-flash", "deepseek-v4-pro", "deepseek-flash", "deepseek-v4.1-flash"]
+export const GO_NEEDS_GLOBAL = [
+  "deepseek-v4-flash",
+  "deepseek-v4-pro",
+  "deepseek-flash",
+  "deepseek-v4.1-flash",
+  "longcat-2.5",
+  "longcat-2.5-free",
+]
 
 /** The gateway's root, from any model's base URL: Zen's and Go's protocol paths, or a connection's. */
 export function inferenceRoot(listed: readonly Listed[]) {
