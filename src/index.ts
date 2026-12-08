@@ -698,11 +698,14 @@ async function setup() {
     )
     return 1
   }
-  if (go && !(await withConsole((await import("./workspace-models")).WorkspaceModels.hasGo(store)))) {
+  const goAccess = go ? await withConsole((await import("./workspace-models")).WorkspaceModels.goAccess(store)) : "ok"
+  if (goAccess !== "ok") {
     process.stderr.write(
-      (await setUpWithGo(store, target))
-        ? "OpenCode Go isn't available for this workspace anymore; run setup without --go to use other models.\n"
-        : "This workspace has no OpenCode Go models for you. Subscribe to Go, or drop --go.\n",
+      goAccess === "global"
+        ? "This workspace's OpenCode Go models all need the Global region. Select Global in the workspace's privacy settings, or drop --go.\n"
+        : (await setUpWithGo(store, target))
+          ? "OpenCode Go isn't available for this workspace anymore; run setup without --go to use other models.\n"
+          : "This workspace has no OpenCode Go models for you. Subscribe to Go, or drop --go.\n",
     )
     return 1
   }

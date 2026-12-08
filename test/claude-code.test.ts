@@ -397,6 +397,7 @@ const goWorkspace = {
       "deepseek-v4.1-flash": entry("deepseek-v4.1-flash"),
       "kimi-k3.1-pro": entry("kimi-k3.1-pro"),
       "glm-5.3": entry("glm-5.3"),
+      "hy4-flash": entry("hy4-flash"),
     },
   },
 }
@@ -405,8 +406,34 @@ test("with --go, points opus and sonnet at Go's strongest models and haiku at it
   expect(ClaudeCode.models(goWorkspace, true)?.tiers).toEqual({
     opus: "opencode-go/glm-5.3",
     sonnet: "opencode-go/kimi-k3.1-pro",
-    haiku: "opencode-go/deepseek-v4.1-flash",
+    haiku: "opencode-go/hy4-flash",
   })
+})
+
+test("with --go, /model lists Go's models alone, those that need the Global region too", () => {
+  expect(ClaudeCode.models(goWorkspace, true)?.options.map((option) => option.model)).toEqual([
+    "opencode-go/glm-5.4",
+    "opencode-go/claude-haiku-5-5",
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/kimi-k3.1-pro",
+    "opencode-go/glm-5.3",
+    "opencode-go/hy4-flash",
+  ])
+  expect(ClaudeCode.models(goWorkspace)?.options.map((option) => option.model)).toContain("claude-opus-5-5")
+})
+
+test("with --go, no slot takes a model that needs the Global region, and only such models means none", () => {
+  const go = (models: Record<string, Record<string, unknown>>) =>
+    ClaudeCode.models({ opencode: goWorkspace.opencode, "opencode-go": { models } }, true)
+
+  expect(go({ "deepseek-v4.1-flash": entry("deepseek-v4.1-flash"), "glm-5.3": entry("glm-5.3") })?.tiers).toEqual({
+    opus: "opencode-go/glm-5.3",
+    sonnet: "opencode-go/glm-5.3",
+    haiku: "opencode-go/glm-5.3",
+  })
+  expect(
+    go({ "deepseek-v4-pro": entry("deepseek-v4-pro"), "deepseek-v4.1-flash": entry("deepseek-v4.1-flash") }),
+  ).toBeUndefined()
 })
 
 test("with --go, a slot whose Go models are all missing takes Go's first model, and no Go means no models", () => {
@@ -441,7 +468,7 @@ test("setup --go starts Claude Code on a Go model, keeps it through syncs, and s
     ANTHROPIC_MODEL: "opencode-go/glm-5.3",
     ANTHROPIC_DEFAULT_OPUS_MODEL: "opencode-go/glm-5.3",
     ANTHROPIC_DEFAULT_SONNET_MODEL: "opencode-go/kimi-k3.1-pro",
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: "opencode-go/deepseek-v4.1-flash",
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: "opencode-go/hy4-flash",
   })
 
   await claude.run()

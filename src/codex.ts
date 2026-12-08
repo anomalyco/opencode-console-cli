@@ -80,8 +80,12 @@ export function models(
   go = false,
 ): Models | undefined {
   const root = WorkspaceModels.inferenceRoot(WorkspaceModels.list(document))
-  // The catalog lists Go's models as `opencode-go/<id>`, newest first.
-  const goModels = catalog.models.filter((model) => model.slug.startsWith("opencode-go/"))
+  // The catalog lists Go's models as `opencode-go/<id>`, newest first; none that needs the Global region is a default.
+  const goModels = catalog.models.filter(
+    (model) =>
+      model.slug.startsWith("opencode-go/") &&
+      !WorkspaceModels.GO_NEEDS_GLOBAL.includes(model.slug.slice("opencode-go/".length)),
+  )
   const preferred = WorkspaceModels.GO_STRONG.flatMap((id) =>
     goModels.filter((model) => model.slug === `opencode-go/${id}`),
   )

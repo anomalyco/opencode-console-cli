@@ -59,9 +59,10 @@ npx @opencode/console setup claude-code --go
 ```
 
 With an OpenCode Go subscription, `--go` starts every agent on Go's models instead of pay-as-you-go ones: in Claude
-Code, the main model and `opus` are GLM-5.3, `sonnet` Kimi K3.1 Pro and `haiku` (background work) DeepSeek V4.1 Flash;
-Codex, Pi, Hermes, DeepSeek Harness and OpenClaw start on GLM-5.3, and OpenClaw signs in to Go's provider only. Setup
-stops if the workspace gives you no Go models. Run setup without `--go` to go back to the default models.
+Code, the main model and `opus` are GLM-5.3, `sonnet` Kimi K3.1 Pro and `haiku` (background work) Hy4 Flash, and
+`/model` lists only Go's models; Codex, Pi, Hermes, DeepSeek Harness and OpenClaw start on GLM-5.3, and OpenClaw signs in
+to Go's provider only. No default is a model that needs the Global region (Go's DeepSeek models), which a workspace
+allows only once it selects Global in its privacy settings. Setup stops if the workspace gives you no Go models. Run setup without `--go` to go back to the default models.
 `setup openclaw --remove` leaves OpenClaw's default model as `--go` set it; pick another with
 `openclaw models set <provider/model>`.
 
