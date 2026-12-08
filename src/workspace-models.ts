@@ -46,13 +46,14 @@ export function newest(listed: readonly Listed[], ...families: string[]) {
 }
 
 /**
- * Go's models for `setup --go`, which a Go subscription covers. `strong` is the main and `opus`/`sonnet` default and
- * `fast` the `haiku` (background) one; each preference list names Go's featured models, so a slot doesn't follow
- * whichever Go model shipped last, and `second` is the other strong one, for `sonnet`. A slot whose models the
- * workspace's Go catalog doesn't list takes Go's first. Undefined when the workspace has no Go models, so no Go access.
+ * The default models for `setup --go`, which a Go subscription covers. `strong` is the main and `opus` default, `second`
+ * the `sonnet` one and `fast` the `haiku` (background) one; each preference list names Go's featured models, so a slot
+ * doesn't follow whichever Go model shipped last. No slot takes a model that needs the Global region, which a workspace
+ * allows only once it opts in, so a slot whose models the catalog doesn't list takes the first Go model any workspace
+ * can use. Undefined without one, so no Go access.
  */
 export function go(listed: readonly Listed[]) {
-  const models = listed.filter((model) => model.provider === "opencode-go")
+  const models = goModels(listed).filter((model) => !GO_NEEDS_GLOBAL.includes(model.id))
   if (models.length === 0) return undefined
   const pick = (...ids: string[]) =>
     ids.map((id) => models.find((model) => model.id === id)).find((model) => model !== undefined) ?? models[0]!
@@ -63,15 +64,38 @@ export function go(listed: readonly Listed[]) {
   }
 }
 
-/** Whether the signed-in member has Go's models, which the Console lists only with a Go subscription. */
-export const hasGo = Effect.fn("WorkspaceModels.hasGo")(function* (store: ConsoleStore.Info) {
+/** Go's models, which the Console lists only with a Go subscription. */
+export function goModels(listed: readonly Listed[]) {
+  return listed.filter((model) => model.provider === "opencode-go")
+}
+
+/**
+ * What `setup --go` can use: `none` without Go's models, `global` when every one needs the Global region, else `ok`.
+ */
+export const goAccess = Effect.fn("WorkspaceModels.goAccess")(function* (store: ConsoleStore.Info) {
   const credential = yield* ConsoleCredentials.fresh(store)
-  return credential !== undefined && go(list(yield* ConsoleClient.fetchModels(credential))) !== undefined
+  const listed = credential ? list(yield* ConsoleClient.fetchModels(credential)) : []
+  if (goModels(listed).length === 0) return "none" as const
+  return go(listed) ? ("ok" as const) : ("global" as const)
 })
 
-/** Go's strongest featured models, strongest first, and its fastest, cheapest ones, fastest first. */
+/** Go's strongest featured models, strongest first, and its fastest, cheapest one. */
 export const GO_STRONG = ["glm-5.3", "kimi-k3.1-pro"]
-export const GO_FAST = ["deepseek-v4.1-flash", "hy4-flash"]
+export const GO_FAST = ["hy4-flash"]
+
+/**
+ * Go models hosted outside Europe and the United States, which the gateway refuses a workspace whose privacy settings
+ * don't allow the Global region (the default): Console's built-in list, `globalRegionDefaults` in opencode-console's
+ * packages/schema/src/model-compliance.ts, and the models the live registry flags `globalRegion` (revision 2831).
+ */
+export const GO_NEEDS_GLOBAL = [
+  "deepseek-v4-flash",
+  "deepseek-v4-pro",
+  "deepseek-flash",
+  "deepseek-v4.1-flash",
+  "longcat-2.5",
+  "longcat-2.5-free",
+]
 
 /** The gateway's root, from any model's base URL: Zen's and Go's protocol paths, or a connection's. */
 export function inferenceRoot(listed: readonly Listed[]) {

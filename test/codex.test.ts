@@ -299,6 +299,19 @@ test("with --go, starts on Go's strongest model the catalog lists, and keeps it 
   expect(toml(codex.paths.config, "model")).toBe("opencode-go/kimi-k3.1-pro")
 })
 
+test("with --go, never starts on a Go model that needs the Global region, and has none when every one does", () => {
+  const server = "https://console.test/console"
+  const catalog = (...slugs: string[]) => ({ models: slugs.map((slug) => ({ slug })) })
+
+  expect(
+    Codex.models(workspaceModels, catalog("opencode-go/deepseek-v4.1-flash", "opencode-go/hy4-flash"), server, true)
+      ?.model,
+  ).toBe("opencode-go/hy4-flash")
+  expect(
+    Codex.models(workspaceModels, catalog("gpt-6-sol", "opencode-go/deepseek-v4-pro"), server, true),
+  ).toBeUndefined()
+})
+
 test("with --go, takes Go's first model when the catalog lists none it prefers, and none without Go's", () => {
   const server = "https://console.test/console"
   expect(Codex.models(workspaceModels, catalog, server, true)?.model).toBe("opencode-go/kimi-k2.5")

@@ -67,8 +67,8 @@ export interface Models {
  * The `opus`, `sonnet` and `haiku` aliases each take the newest Claude model of their family from the first provider
  * that has one (OpenCode's models, then Go's, then the workspace's connections), else the nearest family, else the
  * first model listed, so every alias names a model the member may use. With `go` (`setup --go`) they take Go's models
- * instead (`WorkspaceModels.go`): its strongest two for `opus` and `sonnet`, its fastest for `haiku`; undefined when the
- * workspace has none.
+ * instead (`WorkspaceModels.go`): its strongest two for `opus` and `sonnet`, its fastest for `haiku`, and `/model` lists
+ * only Go's models; undefined when the workspace has none it can use.
  */
 export function models(document: ConsoleClient.ModelsDocument, go = false): Models | undefined {
   const listed = WorkspaceModels.list(document)
@@ -80,11 +80,18 @@ export function models(document: ConsoleClient.ModelsDocument, go = false): Mode
   const tier = (...families: string[]) => gatewayID(WorkspaceModels.newest(listed, ...families)!)
   return {
     baseURL: `${root}/anthropic`,
-    options: listed.map((model) => ({
-      model: gatewayID(model),
-      label: SettingsFile.text(model.entry.name) ?? model.id,
-      ...(model.provider === "opencode" || model.providerName === undefined ? {} : { description: model.providerName }),
-    })),
+    // With `go`, the picker lists Go's models alone, those that need the Global region too.
+    options: (picks ? WorkspaceModels.goModels(listed) : listed).map((model) => {
+      const description = [
+        model.provider === "opencode" ? undefined : model.providerName,
+        picks && WorkspaceModels.GO_NEEDS_GLOBAL.includes(model.id) ? "needs Global region" : undefined,
+      ].filter((part) => part !== undefined)
+      return {
+        model: gatewayID(model),
+        label: SettingsFile.text(model.entry.name) ?? model.id,
+        ...(description.length === 0 ? {} : { description: description.join(" · ") }),
+      }
+    }),
     tiers: picks
       ? { opus: gatewayID(picks.strong), sonnet: gatewayID(picks.second), haiku: gatewayID(picks.fast) }
       : {

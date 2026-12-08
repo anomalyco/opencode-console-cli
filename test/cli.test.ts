@@ -646,18 +646,16 @@ describe("setup claude-code", () => {
   test("--go starts Claude Code on Go's models, and refuses a workspace without Go", async () => {
     const { root } = home()
     const api = (base: string) => ({ api: { anthropic: { base_url: `http://127.0.0.1/inference/${base}/v1` } } })
-    // Whether the workspace still has Go, which a later run takes away.
-    const subscription = { go: true }
+    // The Go models the workspace lists, which later runs narrow to those that need the Global region, then none.
+    const subscription = { go: ["glm-5.3", "kimi-k3.1-pro", "hy4-flash", "deepseek-v4.1-flash"] }
     const goModels = () =>
       Response.json({
         opencode: { models: { "claude-opus-5-5": api("anthropic") } },
-        ...(subscription.go
+        ...(subscription.go.length > 0
           ? {
               "opencode-go": {
                 name: "OpenCode Go",
-                models: Object.fromEntries(
-                  ["glm-5.3", "kimi-k3.1-pro", "deepseek-v4.1-flash"].map((id) => [id, api("go")]),
-                ),
+                models: Object.fromEntries(subscription.go.map((id) => [id, api("go")])),
               },
             }
           : {}),
@@ -674,10 +672,20 @@ describe("setup claude-code", () => {
     expect(conflict.stderr).toBe(
       "--keep-provider works with claude-code, codex, hermes and openclaw, and not with --go\n",
     )
-    expect(setup.stdout).toContain("opus is opencode-go/glm-5.3, sonnet opencode-go/kimi-k3.1-pro, haiku opencode-go/")
+    expect(setup.stdout).toContain(
+      "4 models in /model; opus is opencode-go/glm-5.3, sonnet opencode-go/kimi-k3.1-pro, haiku opencode-go/hy4-flash",
+    )
     expect(settings.env.ANTHROPIC_MODEL).toBe("opencode-go/glm-5.3")
 
-    subscription.go = false
+    subscription.go = ["deepseek-v4.1-flash", "deepseek-v4-pro"]
+    const globalOnly = await cli(root, ["setup", "claude-code", "--go"], { env })
+
+    expect([globalOnly.code, globalOnly.stderr]).toEqual([
+      1,
+      "This workspace's OpenCode Go models all need the Global region. Select Global in the workspace's privacy settings, or drop --go.\n",
+    ])
+
+    subscription.go = []
     const lapsed = await cli(root, ["setup", "claude-code", "--go"], { env })
 
     expect([lapsed.code, lapsed.stderr]).toEqual([
