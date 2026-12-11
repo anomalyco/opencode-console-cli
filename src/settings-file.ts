@@ -26,8 +26,11 @@ export const OwnedFields = {
 
 /** A settings file that exists but isn't a JSON object is the member's to fix, so this throws rather than read it. */
 export function read(file: string): Settings | undefined {
-  const text = ConsoleStore.read(file)
-  if (text === undefined || text.trim() === "") return undefined
+  const raw = ConsoleStore.read(file)
+  if (raw === undefined) return undefined
+  // Windows tools (PowerShell, Notepad) commonly write a UTF-8 BOM before JSON objects.
+  const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw
+  if (text.trim() === "") return undefined
   const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(text))
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
     throw new Error(`${file} isn't valid JSON, so it was left alone. Fix it and run setup again.`)
