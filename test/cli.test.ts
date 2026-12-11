@@ -74,6 +74,53 @@ test("passes its self-test: decides an allowed call and a denied compound comman
   expect(result).toEqual({ stdout: `opencode-console ${version} self-test ok\n`, stderr: "", code: 0 })
 })
 
+test("artifact --help prints only that command's usage and exits 0", async () => {
+  const { root } = home()
+  const usage = (lines: string[]) => `${lines.join("\n")}\n`
+
+  const results = await Promise.all([
+    cli(root, ["artifact", "--help"]),
+    cli(root, ["artifact", "share", "--help"]),
+    cli(root, ["artifact", "secret", "--help"]),
+    cli(root, ["artifact", "logs", "--help"]),
+  ])
+
+  expect(results).toEqual([
+    {
+      stdout: usage([
+        "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
+        "                                     [--replace]",
+        "       opencode-console artifact pull <name> [dir] [--revision <n>] [--force]",
+        "       opencode-console artifact list | delete <name> | logs <name> [--since 1h]",
+        "       opencode-console artifact secret set|delete <name> <SECRET> | secret list <name>",
+      ]),
+      stderr: "",
+      code: 0,
+    },
+    {
+      stdout: usage([
+        "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
+        "                                     [--replace]",
+      ]),
+      stderr: "",
+      code: 0,
+    },
+    {
+      stdout: usage([
+        "Usage: opencode-console artifact secret set|delete <name> <SECRET>",
+        "       opencode-console artifact secret list <name>",
+      ]),
+      stderr: "",
+      code: 0,
+    },
+    {
+      stdout: usage(["Usage: opencode-console artifact logs <name> [--since 1h]"]),
+      stderr: "",
+      code: 0,
+    },
+  ])
+})
+
 test("signs in, decides tool calls with the workspace policy, prints a token and signs out", async () => {
   const { root } = home()
   const console = serve({ config: () => Response.json({ policies }) })
