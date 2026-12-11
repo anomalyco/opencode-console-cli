@@ -21,6 +21,7 @@ const parsed = parseArgs({
     harness: { type: "string" },
     server: { type: "string" },
     json: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
     quiet: { type: "boolean" },
     remove: { type: "boolean" },
     "keep-provider": { type: "boolean" },
@@ -1262,6 +1263,31 @@ function instructionsAndSkills(instructions: number, skills: readonly string[]) 
   ]
 }
 
+/** The `artifact` command's usage: one action's own lines, or every action's when it has none. */
+function artifactUsage(action?: string) {
+  if (action === "share")
+    return [
+      "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
+      "                                     [--replace]",
+    ]
+  if (action === "pull") return ["Usage: opencode-console artifact pull <name> [dir] [--revision <n>] [--force]"]
+  if (action === "list") return ["Usage: opencode-console artifact list [--json]"]
+  if (action === "delete") return ["Usage: opencode-console artifact delete <name> [--json]"]
+  if (action === "logs") return ["Usage: opencode-console artifact logs <name> [--since 1h]"]
+  if (action === "secret")
+    return [
+      "Usage: opencode-console artifact secret set|delete <name> <SECRET>",
+      "       opencode-console artifact secret list <name>",
+    ]
+  return [
+    "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
+    "                                     [--replace]",
+    "       opencode-console artifact pull <name> [dir] [--revision <n>] [--force]",
+    "       opencode-console artifact list | delete <name> | logs <name> [--since 1h]",
+    "       opencode-console artifact secret set|delete <name> <SECRET> | secret list <name>",
+  ]
+}
+
 /**
  * Shares a local folder as one of the workspace's artifacts, pulls one's files, lists them, deletes one, or sets an
  * app's secrets and reads its logs. A harness that runs `artifact share` in its shell watches the shared artifact's
@@ -1271,6 +1297,10 @@ function instructionsAndSkills(instructions: number, skills: readonly string[]) 
 async function artifact() {
   // `secret set|delete <name> <SECRET>` and `secret list <name>` take the artifact and the secret after the action.
   const [, action, target, ...rest] = parsed.positionals
+  if (flags.help === true) {
+    process.stdout.write(`${artifactUsage(action).join("\n")}\n`)
+    return 0
+  }
   const valid =
     action === "pull"
       ? target !== undefined && rest.length <= 1
@@ -1283,16 +1313,7 @@ async function artifact() {
               ? target === undefined
               : (action === "delete" || action === "logs") && target !== undefined)
   if (!valid) {
-    process.stderr.write(
-      [
-        "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
-        "                                     [--replace]",
-        "       opencode-console artifact pull <name> [dir] [--revision <n>] [--force]",
-        "       opencode-console artifact list | delete <name> | logs <name> [--since 1h]",
-        "       opencode-console artifact secret set|delete <name> <SECRET> | secret list <name>",
-        "",
-      ].join("\n"),
-    )
+    process.stderr.write(`${artifactUsage().join("\n")}\n`)
     return 1
   }
   const { Artifact } = await import("./artifact")
