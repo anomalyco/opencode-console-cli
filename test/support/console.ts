@@ -317,7 +317,7 @@ export function fakeConsole(
         revision,
         updated: revision > 1,
         expiresAt,
-        ...(shown === undefined ? {} : { visibility: shown }),
+        ...(shown === undefined ? {} : { visibility: shown, originUrl: `https://${slug}.artifacts.test/` }),
         watching: input.artifacts.watching ?? false,
       } satisfies typeof ArtifactPublished.Encoded)
     }

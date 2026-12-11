@@ -1394,6 +1394,7 @@ async function artifact() {
         ? `Updated ${shared.slug} (revision ${shared.revision}): ${shared.url}`
         : `Shared ${shared.slug}: ${shared.url}`,
       shared.visibility === "public" ? "Public: anyone with the link" : "Private: your workspace",
+      shared.appUrl ? `App: ${shared.appUrl}` : undefined,
       expires(shared.expiresAt),
       shared.watching ? "A session is watching its comments" : undefined,
     ]

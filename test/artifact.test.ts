@@ -409,7 +409,7 @@ test("shares an app from its artifact.json: its assets as files, its bundle and 
 
   expect([shared.code, shared.stdout]).toEqual([
     0,
-    "Shared demo: https://console.test/wrk_test/artifacts/demo\nPublic: anyone with the link\n",
+    "Shared demo: https://console.test/wrk_test/artifacts/demo\nPublic: anyone with the link\nApp: https://demo.artifacts.test/\n",
   ])
   expect(console.state.published).toEqual([
     {
@@ -454,6 +454,19 @@ test("says plainly when Console refuses to change a shared artifact's visibility
   expect([changed.code, changed.stderr]).toEqual([
     1,
     "demo is private. Change who can open it on its page in Console.\n",
+  ])
+})
+
+test("prints an app's own address when it runs server code or is public, never for a private page", async () => {
+  const console = serve({ artifacts: { visibility: "private" } })
+  const app = folder({ "artifact.json": JSON.stringify({ server: "server.js" }), "server.js": "export default {}" })
+
+  const server = await cli(console.url, ["artifact", "share", app, "--name", "server"])
+  const page = await cli(console.url, ["artifact", "share", folder({ "index.md": "# Hi" }), "--name", "page"])
+
+  expect([server.stdout, page.stdout]).toEqual([
+    "Shared server: https://console.test/wrk_test/artifacts/server\nPrivate: your workspace\nApp: https://server.artifacts.test/\n",
+    "Shared page: https://console.test/wrk_test/artifacts/page\nPrivate: your workspace\n",
   ])
 })
 

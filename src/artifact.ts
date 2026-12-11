@@ -216,10 +216,13 @@ export const share = Effect.fnUntraced(function* (
     } satisfies typeof Contract.ArtifactPublish.Type,
     collected.slug,
   ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(Contract.ArtifactPublished)), Effect.scoped)
+  const shown = published.visibility ?? "private"
   return {
     ...published,
     // A Console before apps says none, and keeps every artifact private.
-    visibility: published.visibility ?? "private",
+    visibility: shown,
+    // Its own address, where it's served: for server code or a public artifact; a private page opens in Console.
+    appUrl: collected.manifest?.server !== undefined || shown === "public" ? published.originUrl : undefined,
     files: collected.files.length,
     uploaded: uploads.length,
   }

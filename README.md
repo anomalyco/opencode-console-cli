@@ -188,7 +188,8 @@ project's own Wrangler, after its `build` script if it has one, and only with `-
 code. They run without your `OPENCODE_API_KEY` or `CLOUDFLARE_API_TOKEN`, and must bundle to exactly one module. The
 CLI reads `main`, `assets`, D1, KV and R2 bindings and cron triggers, never an account, route or resource ID. It refuses
 `vars` (use secrets), bindings an app can't have, an `.assetsignore`, an assets folder that holds the server code,
-config or migrations, and any configured path or file that leads outside the folder.
+config or migrations, and any configured path or file that leads outside the folder. The share prints the app's own
+address too, once it runs server code or is public.
 
 ```sh
 printf %s "$STRIPE_KEY" | npx @opencode/console artifact secret set notes STRIPE_KEY
