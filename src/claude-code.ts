@@ -66,27 +66,39 @@ export interface Models {
  *
  * The `opus`, `sonnet` and `haiku` aliases each take the newest Claude model of their family from the first provider
  * that has one (OpenCode's models, then Go's, then the workspace's connections), else the nearest family, else the
- * first model listed, so every alias names a model the member may use.
+ * first model listed, so every alias names a model the member may use. With `go` (`setup --go`) they take Go's models
+ * instead (`WorkspaceModels.go`): its strongest two for `opus` and `sonnet`, its fastest for `haiku`, and `/model` lists
+ * only Go's models; undefined when the workspace has none it can use.
  */
-export function models(document: ConsoleClient.ModelsDocument): Models | undefined {
+export function models(document: ConsoleClient.ModelsDocument, go = false): Models | undefined {
   const listed = WorkspaceModels.list(document)
   const root = WorkspaceModels.inferenceRoot(listed)
-  if (listed.length === 0 || root === undefined) return undefined
+  const picks = go ? WorkspaceModels.go(listed) : undefined
+  if (listed.length === 0 || root === undefined || (go && !picks)) return undefined
   const gatewayID = (model: WorkspaceModels.Listed) =>
     model.provider === "opencode" ? model.id : `${model.provider}/${model.id}`
   const tier = (...families: string[]) => gatewayID(WorkspaceModels.newest(listed, ...families)!)
   return {
     baseURL: `${root}/anthropic`,
-    options: listed.map((model) => ({
-      model: gatewayID(model),
-      label: SettingsFile.text(model.entry.name) ?? model.id,
-      ...(model.provider === "opencode" || model.providerName === undefined ? {} : { description: model.providerName }),
-    })),
-    tiers: {
-      opus: tier("opus", "sonnet", "haiku"),
-      sonnet: tier("sonnet", "opus", "haiku"),
-      haiku: tier("haiku", "sonnet", "opus"),
-    },
+    // With `go`, the picker lists Go's models alone, those that need the Global region too.
+    options: (picks ? WorkspaceModels.goModels(listed) : listed).map((model) => {
+      const description = [
+        model.provider === "opencode" ? undefined : model.providerName,
+        picks && WorkspaceModels.GO_NEEDS_GLOBAL.includes(model.id) ? "needs Global region" : undefined,
+      ].filter((part) => part !== undefined)
+      return {
+        model: gatewayID(model),
+        label: SettingsFile.text(model.entry.name) ?? model.id,
+        ...(description.length === 0 ? {} : { description: description.join(" · ") }),
+      }
+    }),
+    tiers: picks
+      ? { opus: gatewayID(picks.strong), sonnet: gatewayID(picks.second), haiku: gatewayID(picks.fast) }
+      : {
+          opus: tier("opus", "sonnet", "haiku"),
+          sonnet: tier("sonnet", "opus", "haiku"),
+          haiku: tier("haiku", "sonnet", "opus"),
+        },
   }
 }
 
@@ -129,6 +141,8 @@ const Manifest = Schema.Struct({
   models: Schema.optional(Schema.NullOr(ModelsInfo)),
   /** Set by `setup --keep-provider`: Claude Code keeps its own sign-in and models, whatever the workspace serves. */
   keepProvider: Schema.optional(Schema.Boolean),
+  /** Set by `setup --go`: the `opus`, `sonnet` and `haiku` aliases take Go's models alone. */
+  go: Schema.optional(Schema.Boolean),
   /**
    * Whether Claude Code sends the workspace its usage metadata (`shared`), or would but already sends OpenTelemetry to
    * the member's own endpoint (`kept`). Absent when there's no stats target or Claude Code uses the gateway.
@@ -199,6 +213,7 @@ export const refresh = Effect.fn("ClaudeCode.refresh")(function* (
     readonly command: readonly string[]
     readonly harness?: string | undefined
     readonly keepProvider?: boolean | undefined
+    readonly go?: boolean | undefined
   },
   shell: Readonly<Record<string, string | undefined>> = process.env,
 ) {
@@ -211,6 +226,7 @@ export const refresh = Effect.fn("ClaudeCode.refresh")(function* (
   const config = snapshot.config
   const skills = WorkspaceSnapshot.skills(snapshot)
   const keepProvider = setup ? setup.keepProvider === true : previous?.keepProvider === true
+  const go = setup ? setup.go === true : previous?.go === true
   // A background sync reuses the models setup last made while the config's providers are unchanged.
   const providers = createHash("sha256")
     .update(JSON.stringify(config.providers ?? null))
@@ -220,7 +236,7 @@ export const refresh = Effect.fn("ClaudeCode.refresh")(function* (
     ? undefined
     : reused
       ? (previous.models ?? undefined)
-      : models(yield* ConsoleClient.fetchModels(credential))
+      : models(yield* ConsoleClient.fetchModels(credential), go)
   const bundles = yield* Skill.fetchChanged(credential, base.paths.skills, skills, previous?.skills ?? {})
   return yield* ConsoleStore.locked(
     store,
@@ -241,6 +257,7 @@ export const refresh = Effect.fn("ClaudeCode.refresh")(function* (
         bundles,
         providers,
         keepProvider,
+        go,
         stats: snapshot.stats,
         watches: WorkspaceSnapshot.watches(snapshot),
         shell,
@@ -322,6 +339,7 @@ interface Desired {
   readonly bundles: readonly Skill.Bundle[]
   readonly providers: string
   readonly keepProvider: boolean
+  readonly go: boolean
   readonly stats: WorkspaceSnapshot.Stats | undefined
   readonly watches: boolean
   readonly shell: Readonly<Record<string, string | undefined>>
@@ -455,6 +473,7 @@ function apply(store: ConsoleStore.Info, desired: Desired): Applied {
         providers: desired.providers,
         models: desired.models ?? null,
         ...(desired.keepProvider ? { keepProvider: true } : {}),
+        ...(desired.go ? { go: true } : {}),
         ...(usage === undefined ? {} : { usage }),
       }),
     ),
@@ -539,6 +558,8 @@ function settingsValues(desired: Desired): Record<string, unknown> {
     "env.ANTHROPIC_DEFAULT_OPUS_MODEL": desired.models.tiers.opus,
     "env.ANTHROPIC_DEFAULT_SONNET_MODEL": desired.models.tiers.sonnet,
     "env.ANTHROPIC_DEFAULT_HAIKU_MODEL": desired.models.tiers.haiku,
+    // With `--go`, Claude Code starts on Go's strongest model rather than its own default.
+    ...(desired.go ? { "env.ANTHROPIC_MODEL": desired.models.tiers.opus } : {}),
     modelPicker: { options: desired.models.options, replaceBuiltInOptions: true },
   }
 }

@@ -156,6 +156,35 @@ test("keeps Pi's protocol settings for a model Pi ships, with the Console's name
   })
 })
 
+test("with --go, starts new sessions on Go's strongest model, else Go's first, and none without Go", () => {
+  const document = {
+    opencode: { models: { "claude-sonnet-4-6": entry("claude-sonnet-4-6") } },
+    "opencode-go": {
+      models: {
+        "glm-5.4": entry("glm-5.4"),
+        "kimi-k3.1-pro": entry("kimi-k3.1-pro"),
+      },
+    },
+  }
+  expect(Pi.defaultModel(document, true)).toEqual({
+    provider: "opencode-go",
+    id: "kimi-k3.1-pro",
+  })
+  expect(
+    Pi.defaultModel(
+      {
+        ...document,
+        "opencode-go": { models: { "glm-5.4": entry("glm-5.4") } },
+      },
+      true,
+    ),
+  ).toEqual({
+    provider: "opencode-go",
+    id: "glm-5.4",
+  })
+  expect(Pi.defaultModel({ opencode: document.opencode }, true)).toBeUndefined()
+})
+
 test("starts new sessions on the newest Claude Sonnet the member may use, from a provider Pi can call", () => {
   const model = Pi.defaultModel({
     opencode: {

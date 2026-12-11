@@ -63,22 +63,33 @@ export interface Models {
   readonly baseURL: string
   /** The Console's Codex model catalog, which Codex fetches with the same token. */
   readonly catalogURL: string
-  /** The model new sessions start on: the catalog's first, which ranks OpenAI's models first. */
+  /** The model new sessions start on: the catalog's first, which ranks OpenAI's models first, or with `go` Go's. */
   readonly model: string
   readonly count: number
 }
 
 /**
  * The models Codex can run through the gateway, or undefined when the member has none: the catalog
- * (`GET /api/v2/codex/models`) names them, and any model's base URL from `GET /api/v1/models` names the gateway.
+ * (`GET /api/v2/codex/models`) names them, and any model's base URL from `GET /api/v1/models` names the gateway. With
+ * `go` (`setup --go`), new sessions start on Go's strongest model the catalog lists, and there are none without Go's.
  */
 export function models(
   document: ConsoleClient.ModelsDocument,
   catalog: ConsoleClient.CodexModels,
   server: string,
+  go = false,
 ): Models | undefined {
   const root = WorkspaceModels.inferenceRoot(WorkspaceModels.list(document))
-  const first = catalog.models[0]
+  // The catalog lists Go's models as `opencode-go/<id>`, newest first; none that needs the Global region is a default.
+  const goModels = catalog.models.filter(
+    (model) =>
+      model.slug.startsWith("opencode-go/") &&
+      !WorkspaceModels.GO_NEEDS_GLOBAL.includes(model.slug.slice("opencode-go/".length)),
+  )
+  const preferred = WorkspaceModels.GO_STRONG.flatMap((id) =>
+    goModels.filter((model) => model.slug === `opencode-go/${id}`),
+  )
+  const first = go ? (preferred[0] ?? goModels[0]) : catalog.models[0]
   if (root === undefined || first === undefined) return undefined
   return {
     baseURL: `${root}/openai/v1`,
@@ -165,6 +176,8 @@ const Manifest = Schema.Struct({
   models: Schema.optional(Schema.NullOr(ModelsInfo)),
   /** Set by `setup --keep-provider`: Codex keeps its own sign-in and models, whatever the workspace serves. */
   keepProvider: Schema.optional(Schema.Boolean),
+  /** Set by `setup --go`: new sessions start on a Go model. */
+  go: Schema.optional(Schema.Boolean),
   /**
    * `shared` while Codex's usage hook reports token counts to the workspace; absent when there's no stats target or
    * Codex uses the gateway.
@@ -275,6 +288,7 @@ export const refresh = Effect.fn("Codex.refresh")(function* (
     readonly harness?: string | undefined
     readonly environment?: Readonly<Record<string, string>>
     readonly keepProvider?: boolean | undefined
+    readonly go?: boolean | undefined
   },
 ) {
   const previous = manifest(store)
@@ -291,13 +305,14 @@ export const refresh = Effect.fn("Codex.refresh")(function* (
     .digest("hex")
   const reused = !setup && previous?.providers === providers && previous.models !== undefined
   const keepProvider = setup ? setup.keepProvider === true : previous?.keepProvider === true
+  const go = setup ? setup.go === true : previous?.go === true
   const workspaceModels = keepProvider
     ? undefined
     : reused
       ? (previous.models ?? undefined)
       : yield* Effect.all([ConsoleClient.fetchModels(credential), ConsoleClient.fetchCodexModels(credential)], {
           concurrency: 2,
-        }).pipe(Effect.map(([document, catalog]) => models(document, catalog, credential.server)))
+        }).pipe(Effect.map(([document, catalog]) => models(document, catalog, credential.server, go)))
   const bundles = yield* Skill.fetchChanged(credential, base.paths.skills, skills, previous?.skills ?? {})
   const workspace = WorkspaceSnapshot.workspace(credential, snapshot)
   // Codex's own web search runs on OpenAI's side, where no hook sees it, so it's off while any rule could deny a search.
@@ -330,6 +345,7 @@ export const refresh = Effect.fn("Codex.refresh")(function* (
         searchOff: search.some((decision) => decision.effect === "deny"),
         providers,
         keepProvider,
+        go,
         stats: snapshot.stats,
         watches: WorkspaceSnapshot.watches(snapshot),
         explicit: setup !== undefined,
@@ -394,6 +410,7 @@ interface Desired {
   readonly searchOff: boolean
   readonly providers: string
   readonly keepProvider: boolean
+  readonly go: boolean
   readonly stats: WorkspaceSnapshot.Stats | undefined
   readonly watches: boolean
   /** Setup run by the member, which sets every key again; a background sync leaves keys the member changed. */
@@ -572,6 +589,7 @@ function apply(store: ConsoleStore.Info, desired: Desired): Applied {
         providers: desired.providers,
         models: desired.models ?? null,
         ...(desired.keepProvider ? { keepProvider: true } : {}),
+        ...(desired.go ? { go: true } : {}),
         ...(usage === undefined ? {} : { usage }),
       }),
     ),

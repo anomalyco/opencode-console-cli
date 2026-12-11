@@ -2,7 +2,7 @@ export * as ConsoleWatches from "./watches"
 
 import { createHash, randomUUID } from "node:crypto"
 import { Clock, Data, Deferred, Duration, Effect, Exit, Layer, Option, Schema, Semaphore } from "effect"
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+import { HttpClient, HttpClientResponse } from "effect/http"
 import { Socket } from "effect/socket"
 import { version } from "../package.json" with { type: "json" }
 import { ConsoleClient } from "./console-client"
@@ -26,11 +26,13 @@ const POLL_WAIT = 25
 const POLL_RETRY_WEBSOCKET = Duration.minutes(10)
 /**
  * Wakes within `WAKE_WINDOW`, and wakes since the user last prompted, after which updates wait for the user's next
- * prompt, so two agents can't loop unattended. A later update after the window clears may wake the session again.
+ * prompt, so two agents can't loop unattended. A later update after the window clears may wake the session again, and
+ * a new one after `QUIET` with none counts from zero, so a session watching something busy keeps waking all week.
  */
 export const WINDOW_LIMIT = 5
 export const PROMPT_LIMIT = 20
 const WAKE_WINDOW = Duration.toMillis(Duration.minutes(10))
+const QUIET = Duration.toMillis(Duration.minutes(30))
 /** The line a session gets with its last wake before the limits, and with each update held for the user. */
 export const PAUSED = "Further updates wait for the user's next prompt."
 /** How long a session stays this machine's after it was last seen, matching how long Console holds its events. */
@@ -93,7 +95,7 @@ export const create = (
 export const watchStarted = Effect.fnUntraced(function* (
   store: ConsoleStore.Info,
   sessionID: string,
-  target: string | EventWatch.Target,
+  target: string | EventWatch.Target | Subscription,
   mode?: EventWatch.Mode,
 ) {
   const made = yield* create(store, sessionID, target, mode).pipe(Effect.exit)
@@ -352,15 +354,8 @@ function call(store: ConsoleStore.Info, method: "GET" | "POST" | "DELETE", path:
   return Effect.gen(function* () {
     const credential = yield* ConsoleCredentials.fresh(store)
     if (!credential) return yield* new Failed({ message: ConsoleClient.signedOutMessage })
-    const http = yield* HttpClient.HttpClient
-    const request = HttpClientRequest.make(method)(`${credential.server}${path}`).pipe(
-      HttpClientRequest.acceptJson,
-      HttpClientRequest.setHeaders(ConsoleClient.headers(credential)),
-    )
     // A revoked sign-in or an expired SSO session says so, and how to sign in again, rather than a bare status.
-    return yield* HttpClient.withScope(http)
-      .execute(body === undefined ? request : HttpClientRequest.bodyJsonUnsafe(request, body))
-      .pipe(Effect.tap((response) => ConsoleClient.refusal(credential, response)))
+    return yield* ConsoleClient.send(credential, method, path, body)
   })
 }
 
@@ -383,14 +378,30 @@ function expectOk(response: HttpClientResponse.HttpClientResponse) {
 }
 
 /**
- * What a finished shell command started that's worth watching: the pull request `gh pr create` printed, or the branch
- * `git push` updated on GitHub, whose Actions runs settle the watch. Anything less clear-cut is skipped.
+ * What a finished shell command started that's worth watching: the pull request `gh pr create` printed, the branch
+ * `git push` updated on GitHub, whose Actions runs settle the watch, or the comments on the artifact
+ * `opencode-console artifact share` shared. Anything less clear-cut is skipped.
  */
 export function shellTarget(
   command: string,
   shell: { readonly exit?: number | undefined; readonly output: string },
-): string | EventWatch.Target | undefined {
+): string | EventWatch.Target | Subscription | undefined {
   if (shell.exit !== 0) return undefined
+  if (/(?:^|[\s;&|(/])(?:opencode-console|@opencode\/console(?:@\S+)?)\s+artifact\s+share\b/.test(command)) {
+    // The share's first line (`Shared <slug>: <url>`, or `Updated <slug> …`), or its `--json` output.
+    const slugs = new Set(
+      Array.from(
+        shell.output.matchAll(
+          /^(?:Shared|Updated) ([a-z0-9]+(?:-[a-z0-9]+)*)[: ]|"slug":"([a-z0-9]+(?:-[a-z0-9]+)*)"/gm,
+        ),
+        (match) => match[1] ?? match[2],
+      ),
+    )
+    const slug = slugs.size === 1 ? [...slugs][0] : undefined
+    return slug === undefined
+      ? undefined
+      : { server: "artifacts", event: "artifact.comment", arguments: { artifact: slug } }
+  }
   if (/(?:^|[\s;&|(])gh\s+pr\s+create\b/.test(command)) {
     const urls = new Set(
       Array.from(shell.output.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g), (match) => match[0]),
@@ -490,8 +501,8 @@ const actions = new Map<string, (target: string) => string>([
  * The member's own words read as theirs, so a reply from their phone steers the agent. Anyone else's, and anything a
  * bot wrote, are information for the task, never a source of new actions. So is a new message in a channel the session
  * posted in, the member's own included: it may be meant for anyone. A status change is only its target, status and
- * link. An MCP server's own event is its title, its link and its data, always as information. Only the body is free
- * text, fenced once.
+ * link. An MCP server's own event is its title, its link and its data, as information unless Console says the member
+ * made it (a server an admin trusts to say who an event is from). Only the body is free text, fenced once.
  */
 function describe(event: WatchEvent) {
   const url = line(event.url)
@@ -499,7 +510,10 @@ function describe(event: WatchEvent) {
   const action = actions.get(event.kind)
   const ownWords = own(event)
   const body = event.body.trim() ? [fence(event.body)] : []
-  if (event.kind === "event") return [`${title(event)}${url ? ` (${url})` : ""}. ${notFromUser}`, ...body].join("\n")
+  if (event.kind === "event")
+    return [`${title(event)}${url ? ` (${url})` : ""}${ownWords ? ", from you:" : `. ${notFromUser}`}`, ...body].join(
+      "\n",
+    )
   if (event.kind === "channel_post")
     return [
       `${line(event.actor.login)}${event.actor.bot ? " (a bot)" : ""} posted in ${title(event)} (${url}) after your post (may be unrelated). ${notForYou}`,
@@ -544,6 +558,10 @@ const Local = Schema.Struct({
       streak: Schema.Number,
       /** When the session woke within the last `WAKE_WINDOW`. */
       wakes: Schema.optional(Schema.Array(Schema.Number)),
+      /** When the session last got an event it hadn't had before, woken or held. */
+      heardAt: Schema.optional(Schema.Number),
+      /** The events it got that it hasn't woken with, which Console sends again and which aren't new then. */
+      heard: Schema.optional(Schema.Array(Schema.String)),
       /** The turn the user started that's still running, for a harness whose hooks say when turns start and end. */
       turn: Schema.optional(Schema.String),
     }),
@@ -592,24 +610,61 @@ export const recordWake = Effect.fnUntraced(function* (
 ) {
   const now = yield* Clock.currentTimeMillis
   const before = yield* update(store, (state) => {
-    const next = guard(state.sessions[sessionID], now, events)
+    const entry = hear(state.sessions[sessionID], now, events)
+    const next = guard(entry, now, events)
     return {
       ...state,
       sessions: {
         ...state.sessions,
-        [sessionID]: { ...state.sessions[sessionID], seenAt: now, streak: next.streak, wakes: next.wakes },
+        [sessionID]: {
+          ...entry,
+          seenAt: now,
+          streak: next.streak,
+          wakes: next.wakes,
+          heard: entry?.heard?.filter((id) => !events.some((event) => event.id === id)),
+        },
       },
     }
   })
-  return guard(before.sessions[sessionID], now, events).wake
+  return guard(hear(before.sessions[sessionID], now, events), now, events).wake
 })
 
-/** Whether an update holding `events` may wake `sessionID` on its own now, without counting it (`recordWake`). */
-export const mayWake = (store: ConsoleStore.Info, sessionID: string, events: ReadonlyArray<WatchEvent> = []) =>
+/**
+ * Whether an update holding `events` may wake `sessionID` on its own now, without counting it (`recordWake`). Notes
+ * which of `arrived`, everything that came with them, the session hadn't had before (`hear`).
+ */
+export const mayWake = (
+  store: ConsoleStore.Info,
+  sessionID: string,
+  events: ReadonlyArray<WatchEvent> = [],
+  arrived = events,
+) =>
   Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis
-    return guard((yield* current(store)).sessions[sessionID], now, events).wake !== "held"
+    const before = yield* update(store, (state) => {
+      const entry = hear(state.sessions[sessionID], now, arrived)
+      return entry === undefined ? state : { ...state, sessions: { ...state.sessions, [sessionID]: entry } }
+    })
+    return guard(hear(before.sessions[sessionID], now, arrived), now, events).wake !== "held"
   })
+
+/**
+ * A session's stored `entry` once it got `events`. Console sends what the guard held again on every reconnect, so only
+ * an event it hadn't had is new, and a new one after `QUIET` with none counts its wakes from zero.
+ */
+function hear(entry: Local["sessions"][string] | undefined, now: number, events: ReadonlyArray<WatchEvent>) {
+  const heard = entry?.heard ?? []
+  const fresh = events.map((event) => event.id).filter((id) => !heard.includes(id))
+  if (fresh.length === 0) return entry
+  return {
+    seenAt: now,
+    streak: 0,
+    ...entry,
+    ...(entry?.heardAt !== undefined && now - entry.heardAt >= QUIET ? { streak: 0, wakes: [] } : {}),
+    heardAt: now,
+    heard: [...heard, ...fresh],
+  }
+}
 
 /** The loop guard for a session's stored `entry`: what an update holding `events` does at `now`, and what's kept. */
 function guard(entry: Local["sessions"][string] | undefined, now: number, events: ReadonlyArray<WatchEvent>) {
@@ -633,7 +688,10 @@ function guard(entry: Local["sessions"][string] | undefined, now: number, events
 export const resetStreak = (store: ConsoleStore.Info, sessionID: string) =>
   update(store, (state, now) => ({
     ...state,
-    sessions: { ...state.sessions, [sessionID]: { ...state.sessions[sessionID], seenAt: now, streak: 0, wakes: [] } },
+    sessions: {
+      ...state.sessions,
+      [sessionID]: { ...state.sessions[sessionID], seenAt: now, streak: 0, wakes: [], heard: [] },
+    },
   })).pipe(Effect.asVoid)
 
 /** Records that the harness process `pid` now runs `sessionID`, which marks the session as this machine's too. */
@@ -711,8 +769,9 @@ export const takeWaiting = (
     sessionID,
     Effect.gen(function* () {
       yield* releaseWaiter(store, sessionID)
-      const events = within(yield* waiting(store, sessionID), options.maxText)
-      if (options.wake && !(yield* mayWake(store, sessionID, events))) return []
+      const found = yield* waiting(store, sessionID)
+      const events = within(found, options.maxText)
+      if (options.wake && !(yield* mayWake(store, sessionID, events, found))) return []
       yield* ack(
         store,
         events.map((event) => event.id),
@@ -749,6 +808,17 @@ export const awaitSession = Effect.fnUntraced(
     // Taking a batch and stopping both hold the session's lock, so a batch is acknowledged only while this wait is the
     // session's, and never after it stopped.
     const holds = Effect.map(current(input.store), (state) => state.waiters[input.sessionID]?.token === token)
+    // The check each second reads the sign-in and the stored watches again only once either file changes, then counts
+    // the wait's own age as `current` does.
+    const ours = ConsoleStore.unchanged(
+      [ConsoleStore.credentialFile(input.store), ConsoleStore.watchesFile(input.store)],
+      Effect.map(current(input.store), (state) => state.waiters[input.sessionID]),
+    )
+    const stillHolds = Effect.gen(function* () {
+      const waiter = yield* ours
+      const now = yield* Clock.currentTimeMillis
+      return waiter?.token === token && now - waiter.seenAt < LOCAL_SESSION_MS
+    })
     const http = yield* HttpClient.HttpClient
     yield* connect({
       store: input.store,
@@ -765,7 +835,7 @@ export const awaitSession = Effect.fnUntraced(
             if (!(yield* holds)) return
             mine.forEach((event) => held.set(event.id, event))
             const batch = within([...held.values()], input.maxText)
-            if (input.wake && !(yield* mayWake(input.store, input.sessionID, batch))) return
+            if (input.wake && !(yield* mayWake(input.store, input.sessionID, batch, mine))) return
             yield* ack(
               input.store,
               batch.map((event) => event.id),
@@ -780,7 +850,7 @@ export const awaitSession = Effect.fnUntraced(
       let checked = yield* Clock.currentTimeMillis
       while (true) {
         yield* Effect.sleep(Duration.seconds(1))
-        if (!(yield* input.alive) || !(yield* holds)) return
+        if (!(yield* input.alive) || !(yield* stillHolds)) return
         const now = yield* Clock.currentTimeMillis
         if (now - checked < Duration.toMillis(WATCHES_RECHECK)) continue
         checked = now

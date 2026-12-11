@@ -318,3 +318,31 @@ test("checks where a command runs and where a search looks", async () => {
   expect(await at("grep", ["secret"], outside)).toEqual(blocked)
   expect(await at("glob", ["*.ts"], "/repo/src")).toEqual(allowed)
 })
+
+// Console writes an MCP tool pattern as `<server>_<normalized pattern>` per server (`PolicyEval.mcpToolStatements`), a
+// hint OpenCode reads by its own tool names; the gateway decides by each server's raw names. These pin what the hint
+// does. Console's normalization replaces every character outside `[a-zA-Z0-9_*?-]` with `_`.
+test("keeps an MCP tool pattern's * and ? when normalizing it to OpenCode's tool names", async () => {
+  // `delete.?tem*`, normalized.
+  const statement = deny("tool.use", "ops_delete_?tem*:*")
+
+  expect(await check(acme(statement), { action: "ops_delete_items", resources: ["*"] })).toEqual(blocked)
+  expect(await check(acme(statement), { action: "ops_read", resources: ["*"] })).toEqual(allowed)
+})
+
+test("denies a sibling server's tool whose OpenCode name starts like a pattern's server (ops + delete_*, ops_delete + read)", async () => {
+  const policies = acme(deny("tool.use", "ops_delete_*:*"))
+
+  expect(await check(policies, { action: "ops_delete_repo", resources: ["*"] })).toEqual(blocked)
+  // The gateway allows `read` on `ops_delete`; OpenCode, reading `ops_delete_read`, refuses it first.
+  expect(await check(policies, { action: "ops_delete_read", resources: ["*"] })).toEqual(blocked)
+})
+
+test("denies both raw names OpenCode names alike (delete.item and delete_item)", async () => {
+  // `delete.item`, normalized.
+  const policies = acme(deny("tool.use", "ops_delete_item:*"))
+
+  // OpenCode names both `delete.item` and `delete_item` as `ops_delete_item`; the gateway refuses only `delete.item`.
+  expect(await check(policies, { action: "ops_delete_item", resources: ["*"] })).toEqual(blocked)
+  expect(await check(policies, { action: "ops_delete_items", resources: ["*"] })).toEqual(allowed)
+})

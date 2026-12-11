@@ -59,10 +59,13 @@ export function providers(document: ConsoleClient.ModelsDocument, builtin: Built
   return [...grouped].map(([id, models]) => ({ id, name: document[id]?.name ?? id, models }))
 }
 
-/** The model a new Pi session starts on: the newest Claude Sonnet the member may use, else the nearest, else the first. */
-export function defaultModel(document: ConsoleClient.ModelsDocument) {
+/**
+ * The model a new Pi session starts on: the newest Claude Sonnet the member may use, else the nearest, else the first,
+ * or with `go` (`setup --go`) Go's strongest.
+ */
+export function defaultModel(document: ConsoleClient.ModelsDocument, go = false) {
   const listed = WorkspaceModels.list(document).filter((item) => route(item) !== undefined)
-  const picked = WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
+  const picked = go ? WorkspaceModels.go(listed)?.strong : WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
   return picked && { provider: picked.provider, id: picked.id }
 }
 

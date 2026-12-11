@@ -3,9 +3,9 @@
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-works-with-g-dark-20.svg"><img alt="Works with OpenCode" src="https://opencode.ai/brand/badges/opencode-works-with-g-light-20.svg" height="20" /></picture></a>
 
-Connects Claude Code, Pi, Codex, DeepSeek Harness and Hermes Agent to an OpenCode Console workspace. They then use the
-workspace's models and any MCP servers, skills and instructions it has, and their tool calls follow the workspace's
-policies. OpenCode connects to Console on its own, so OpenCode users don't need this package.
+Connects Claude Code, Pi, Codex, DeepSeek Harness, Hermes Agent and OpenClaw to an OpenCode Console workspace. They then
+use the workspace's models and any MCP servers, skills and instructions it has, and their tool calls follow the
+workspace's policies. OpenCode connects to Console on its own, so OpenCode users don't need this package.
 
 ## Set up Claude Code
 
@@ -30,9 +30,9 @@ On Windows, in PowerShell:
 
 The installer downloads the binary for your computer from Anomaly's release service (`https://anoma.ly/release`), checks
 its size, SHA-256 and signature, runs its self-test, then runs `setup` with it. Replace `claude-code` with `pi`,
-`codex`, `deepseek-harness` or `hermes` for another agent. On Linux it needs OpenSSL 3 to check the signature. Put
-`--channel beta` or `--channel dev` before `setup` to install a prerelease, or `--version <version>` to install a
-specific release from npm.
+`codex`, `deepseek-harness`, `hermes` or `openclaw` for another agent. On Linux it needs OpenSSL 3 to check the
+signature. Put `--channel beta` or `--channel dev` before `setup` to install a prerelease, or `--version <version>` to
+install a specific release from npm.
 
 ## Set up Pi
 
@@ -52,12 +52,27 @@ npx @opencode/console setup codex
 Setup writes Codex's `~/.codex/config.toml` and `hooks.json` (or those in `CODEX_HOME`) and approves its policy hooks,
 so Codex runs them without asking in `/hooks`.
 
+## Use only OpenCode Go models
+
+```sh
+npx @opencode/console setup claude-code --go
+```
+
+With an OpenCode Go subscription, `--go` starts every agent on Go's models instead of pay-as-you-go ones: in Claude
+Code, the main model and `opus` are GLM-5.3, `sonnet` Kimi K3.1 Pro and `haiku` (background work) Hy4 Flash, and
+`/model` lists only Go's models; Codex, Pi, Hermes, DeepSeek Harness and OpenClaw start on GLM-5.3, and OpenClaw signs in
+to Go's provider only. No default is a model that needs the Global region (Go's DeepSeek and LongCat 2.5 models), which a workspace
+allows only once it selects Global in its privacy settings. Setup stops if the workspace gives you no Go models. Run setup without `--go` to go back to the default models.
+`setup openclaw --remove` leaves OpenClaw's default model as `--go` set it; pick another with
+`openclaw models set <provider/model>`.
+
 ## Keep your own Claude or ChatGPT sign-in
 
 ```sh
 npx @opencode/console setup claude-code --keep-provider
 npx @opencode/console setup codex --keep-provider
 npx @opencode/console setup hermes --keep-provider
+npx @opencode/console setup openclaw --keep-provider
 ```
 
 Claude Code or Codex keeps your own sign-in and models, and still gets the workspace's policies, plus any MCP servers,
@@ -65,8 +80,8 @@ skills and instructions the workspace has. They then report each request's token
 which counts them in its usage and the Leaderboard's Tokens ranking at $0. They never send prompts or code. Codex
 reports them from a hook after each model response; it needs Codex 0.164.0 or later. An OpenTelemetry endpoint you
 already set for Claude Code stays yours, and Claude Code reports nothing to the workspace.
-`npx @opencode/console status` shows which applies. Hermes keeps its own providers and models the same way, and sends
-no usage. Run setup without `--keep-provider` to use the workspace's models again.
+`npx @opencode/console status` shows which applies. Hermes and OpenClaw keep their own providers and models the same
+way, and send no usage. Run setup without `--keep-provider` to use the workspace's models again.
 
 ## Set up DeepSeek Harness
 
@@ -91,6 +106,28 @@ workspace's models, and every tool call and `/skill` goes through the workspace'
 messaging gateway and cron alike. It needs Hermes Agent 0.22.6 or later. Hermes loads plugins when its gateway starts,
 so run `hermes gateway restart` after setup. Hermes doesn't watch Slack threads or GitHub work yet.
 
+## Set up OpenClaw
+
+```sh
+npx @opencode/console setup openclaw
+```
+
+Setup writes `~/.openclaw/openclaw.json` (or `OPENCLAW_CONFIG_PATH`, `$OPENCLAW_STATE_DIR/openclaw.json`,
+`OPENCLAW_PROFILE`'s, or `--profile <name>`'s, which picks it as `openclaw --profile <name>` does), adds the `opencode-console`
+plugin, MCP servers and skills, and puts any workspace instructions in the default agent's `AGENTS.md`. On a fresh
+install, setup waits for OpenClaw to create `AGENTS.md`, writes the instructions on the first tool call after that, and
+they apply from the next session. Every tool call goes through the workspace's policies, in chat, channels and cron
+alike. OpenClaw loads plugins when its Gateway starts, so run `openclaw gateway restart` after setup.
+
+The models come from OpenClaw's own `opencode` (Zen) and `opencode-go` (Go) providers: for each one the workspace
+offers, setup installs the provider's plugin if OpenClaw doesn't have it (`openclaw plugins install
+@openclaw/opencode-provider`; OpenClaw ships Go's with its release and Zen's apart from it), then runs `openclaw models auth login --provider <provider> --method oauth`, which shows a code to approve in
+OpenCode Console, and OpenClaw keeps and refreshes that sign-in itself. An install that names no model yet starts new
+sessions on the provider's starter model. Browser sign-in for OpenCode needs OpenClaw 2026.11.7 or later. Without a
+terminal, or on an older OpenClaw, setup prints the command to run instead, and an API key works too
+(`openclaw models auth paste-api-key --provider opencode`). `--remove` leaves OpenClaw's sign-in and that plugin in place;
+`openclaw models auth logout` signs it out.
+
 ## Watch Slack threads, GitHub work and MCP server events
 
 When the workspace has event watches on, sessions get updates on the Slack threads and GitHub pull requests, issues,
@@ -109,6 +146,62 @@ A session can also watch events from the workspace's other MCP servers, such as 
 offers them over MCP Events and you can use it in the workspace. The `events` tool lists what each server offers, and
 `watch` takes a server, an event and that event's arguments. Console checks your access to the server again for every
 event. The agent is told each event comes from the server, and not to act on requests in it that you haven't made.
+
+## Share a folder as an artifact
+
+```sh
+npx @opencode/console artifact share ./out --ttl 7d
+```
+
+When the workspace has artifacts on, `artifact share` uploads a folder with an `index.md` or an `index.html` and prints its link, which
+the workspace's members can open and comment on. The folder's name names the artifact unless you pass `--name`.
+Dotfiles are skipped, and a share holds up to 500 files and 100 MB, with no file over 25 MB. Sharing the same name
+again updates the artifact at the same link and uploads only the files that changed. `--replace` shares over a
+teammate's artifact of the same name, and `--ttl` (`12h`, `7d`, `2w`) makes it expire after that long. `artifact list`
+lists the workspace's artifacts, and `artifact delete <name>` deletes one you shared. A Claude Code, Codex, Pi or
+DeepSeek Harness session that runs `artifact share` watches the artifact's comments, which reach it as other watched
+updates do. When the folder is in a git checkout, the share notes its `origin` remote (without any credentials in it),
+branch and commit, which Console keeps with the revision.
+
+A new artifact follows the workspace's default for who can open it unless you pass `--private` (the workspace's
+members) or `--public` (anyone with the link). The share says which it got. Sharing again keeps it as it is; change it
+on the artifact's page in Console.
+
+```sh
+npx @opencode/console artifact pull launch-plan --revision 3
+```
+
+`artifact pull <name> [dir]` writes an artifact's latest files, or `--revision`'s, into `dir` (`./<name>` by default).
+The folder must be new or empty unless you pass `--force`. Every file is checked against its SHA-256 before anything is
+written.
+
+### Share an app
+
+```sh
+npx @opencode/console artifact share ./notes --build
+```
+
+When the workspace runs apps, a folder with an `artifact.json` shares as one, as OpenCode shares it: its `assets` folder
+is served, and its `server` bundle and each binding's `migrations` deploy as server code and storage, never served. A
+Wrangler project (`wrangler.json`, `wrangler.jsonc` or `wrangler.toml`) shares too. Its `main` is bundled by the
+project's own Wrangler, after its `build` script if it has one, and only with `--build`, since both run the project's
+code. They run without your `OPENCODE_API_KEY` or `CLOUDFLARE_API_TOKEN`, and must bundle to exactly one module. The
+CLI reads `main`, `assets`, D1, KV and R2 bindings and cron triggers, never an account, route or resource ID. It refuses
+`vars` (use secrets), bindings an app can't have, an `.assetsignore`, an assets folder that holds the server code,
+config or migrations, and any configured path or file that leads outside the folder. The share prints the app's own
+address too, once it runs server code or is public.
+
+```sh
+printf %s "$STRIPE_KEY" | npx @opencode/console artifact secret set notes STRIPE_KEY
+npx @opencode/console artifact secret list notes
+npx @opencode/console artifact logs notes --since 6h
+```
+
+`artifact secret set <name> <SECRET>` sets a secret the app's server code reads on `env`, taking the value piped in,
+never from the terminal. `secret list` names an app's secrets, and `secret delete` removes one. The secret commands
+use your own sign-in and ignore `OPENCODE_API_KEY`, as Console sets secrets for no key. `artifact logs <name>` prints
+what the app's server code logged, newest first, an hour back by default and up to a day with `--since` (`30m`,
+`6h`). Whoever shared an app, and the workspace's owners and admins, manage its secrets.
 
 ## Updates
 
@@ -137,6 +230,7 @@ npx @opencode/console setup pi --remove            # Undo the Pi setup and keep 
 npx @opencode/console setup codex --remove         # Undo the Codex setup and keep the sign-in
 npx @opencode/console setup deepseek-harness --remove  # Undo the DeepSeek Harness setup and keep the sign-in
 npx @opencode/console setup hermes --remove        # Undo the Hermes setup for the profile and keep the sign-in
+npx @opencode/console setup openclaw --remove      # Undo the OpenClaw setup for the install and keep the sign-in
 npx @opencode/console logout                       # Sign out
 ```
 

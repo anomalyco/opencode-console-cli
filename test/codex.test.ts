@@ -101,6 +101,8 @@ function member(
       synced(Codex.refresh(store, { paths, command, harness: "codex_cli_rs/0.167.0", environment })),
     /** Setup with `--keep-provider`. */
     keep: () => synced(Codex.refresh(store, { paths, command, harness: "codex_cli_rs/0.167.0", keepProvider: true })),
+    /** Setup with `--go`. */
+    go: () => synced(Codex.refresh(store, { paths, command, harness: "codex_cli_rs/0.167.0", go: true })),
     sync: () => synced(Codex.refresh(store)),
     remove: () => Codex.remove(store),
   }
@@ -282,6 +284,42 @@ test("sends model requests to the gateway with the member's token, starting on t
       timeout_ms: 15000,
     },
   })
+})
+
+test("with --go, starts on Go's strongest model the catalog lists, and keeps it through syncs", async () => {
+  const codex = member({
+    codexModels: {
+      models: [{ slug: "gpt-6-sol" }, { slug: "opencode-go/glm-5.4" }, { slug: "opencode-go/kimi-k3.1-pro" }],
+    },
+  })
+
+  await codex.go()
+  await codex.sync()
+
+  expect(toml(codex.paths.config, "model")).toBe("opencode-go/kimi-k3.1-pro")
+})
+
+test("with --go, never starts on a Go model that needs the Global region, and has none when every one does", () => {
+  const server = "https://console.test/console"
+  const catalog = (...slugs: string[]) => ({ models: slugs.map((slug) => ({ slug })) })
+
+  expect(
+    Codex.models(workspaceModels, catalog("opencode-go/deepseek-v4.1-flash", "opencode-go/hy4-flash"), server, true)
+      ?.model,
+  ).toBe("opencode-go/hy4-flash")
+  expect(
+    Codex.models(workspaceModels, catalog("gpt-6-sol", "opencode-go/deepseek-v4-pro"), server, true),
+  ).toBeUndefined()
+})
+
+test("with --go, takes Go's first model when the catalog lists none it prefers, and none without Go's", () => {
+  const server = "https://console.test/console"
+  expect(Codex.models(workspaceModels, catalog, server, true)?.model).toBe("opencode-go/kimi-k2.5")
+  expect(
+    Codex.models(workspaceModels, { models: [{ slug: "opencode-go/glm-5.3" }, ...catalog.models] }, server, true)
+      ?.model,
+  ).toBe("opencode-go/glm-5.3")
+  expect(Codex.models(workspaceModels, { models: [{ slug: "gpt-6-sol" }] }, server, true)).toBeUndefined()
 })
 
 test("keeps the member's own settings and comments in config.toml as they wrote them", async () => {

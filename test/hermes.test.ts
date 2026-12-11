@@ -80,9 +80,16 @@ function member(
   const paths = Hermes.paths({ env: {}, home, platform: "linux" })
   const synced = <A, E>(refresh: Effect.Effect<A, E, HttpClient.HttpClient>) =>
     Effect.runPromise(WorkspaceSync.sync(store, { force: true }).pipe(Effect.andThen(refresh), against(console)))
-  const setup = (target = paths, keepProvider = false) =>
+  const setup = (target = paths, keepProvider = false, go = false) =>
     synced(
-      Hermes.refresh(store, { paths: target, command, environment: {}, harness: "HermesAgent/0.23.0", keepProvider }),
+      Hermes.refresh(store, {
+        paths: target,
+        command,
+        environment: {},
+        harness: "HermesAgent/0.23.0",
+        keepProvider,
+        go,
+      }),
     )
   return {
     store,
@@ -90,6 +97,8 @@ function member(
     paths,
     run: () => setup(),
     keep: () => setup(paths, true),
+    /** Setup with `--go`. */
+    go: () => setup(paths, false, true),
     setup,
     sync: (harness?: string) => synced(Hermes.refresh(store, undefined, harness)),
     remove: (target = paths) => Hermes.remove(store, target.home),
@@ -166,6 +175,19 @@ test("finds hooks off when the plugin's files are gone", async () => {
   rmSync(hermes.paths.plugin, { recursive: true })
 
   expect(hooksOff(hermes)?.reason).toBe(`the opencode-console plugin isn't enabled in ${hermes.paths.config}`)
+})
+
+test("with --go, starts on a Go model, keeps it through syncs, and setup without --go takes it back", async () => {
+  const hermes = member()
+
+  await hermes.go()
+  await hermes.sync()
+
+  expect(yaml(hermes.paths.config).model.default).toBe("opencode-go/kimi-k2.5")
+
+  await hermes.run()
+
+  expect(yaml(hermes.paths.config).model.default).toBe("claude-sonnet-4-6")
 })
 
 test("sends model requests to the gateway's Responses API with a token minted for each, starting on Claude Sonnet", async () => {
@@ -355,6 +377,49 @@ test("updates every profile setup connected on sync, and --remove takes out only
   expect(Object.keys(Hermes.manifest(hermes.store)?.profiles ?? {})).toEqual([hermes.paths.home])
 })
 
+test("updates the other profiles on sync when one's config.yaml can't be read, and still fails the sync", async () => {
+  const hermes = member({ instructions: [{ name: "Style", content: "Use tabs." }] })
+  const work = Hermes.paths({ profile: "work", env: {}, home: hermes.home, platform: "linux" })
+  await hermes.run()
+  await hermes.setup(work)
+  write(hermes.paths.config, "model: [unclosed\n")
+  rmSync(work.soul)
+
+  await expect(hermes.sync()).rejects.toThrow(hermes.paths.config)
+
+  expect(read(work.soul)).toContain("Use tabs.")
+})
+
+test("leaves out a profile --remove took out while a sync was fetching its skills", async () => {
+  const skills: unknown[] = []
+  const removing = { during: () => {} }
+  const hermes = member({
+    skills,
+    bundles: {
+      get deploy() {
+        removing.during()
+        return {
+          format: 2,
+          slug: "deploy",
+          version: "v1",
+          files: [{ path: "SKILL.md", kind: "text", content: "---\ntitle: Deploy\n---\nShip it." }],
+        }
+      },
+    },
+  })
+  await hermes.run()
+  skills.push({ slug: "deploy", version: "v1" })
+  removing.during = () => {
+    removing.during = () => {}
+    hermes.remove()
+  }
+
+  await hermes.sync()
+
+  expect(existsSync(hermes.paths.config)).toBe(false)
+  expect(existsSync(Hermes.manifestFile(hermes.store))).toBe(false)
+})
+
 test("finds the profile Hermes would use: --profile, else HERMES_HOME, else the active profile, else ~/.hermes", () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "opencode-console-hermes-paths-"))
   homes.push(home)
@@ -363,6 +428,10 @@ test("finds the profile Hermes would use: --profile, else HERMES_HOME, else the 
     Hermes.paths({ home, platform: "linux", env: {}, ...input }).home
 
   expect(resolve({ profile: "bot" })).toBe(path.join(home, ".hermes", "profiles", "bot"))
+  // As `hermes --profile`: profiles live under the root HERMES_HOME names, a custom deployment's or a profile's root.
+  expect(resolve({ profile: "bot", env: { HERMES_HOME: "/opt/data" } })).toBe("/opt/data/profiles/bot")
+  expect(resolve({ profile: "bot", env: { HERMES_HOME: "/opt/data/profiles/work" } })).toBe("/opt/data/profiles/bot")
+  expect(resolve({ profile: "default", env: { HERMES_HOME: "/opt/data" } })).toBe("/opt/data")
   expect(resolve({ env: { HERMES_HOME: "~/elsewhere" } })).toBe(path.join(home, "elsewhere"))
   expect(resolve({})).toBe(path.join(home, ".hermes", "profiles", "work"))
   expect(Hermes.paths({ home: "/nowhere", platform: "linux", env: {} }).home).toBe("/nowhere/.hermes")

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto"
 import { rmSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Effect, Option, Schema } from "effect"
+import { Effect, Exit, Option, Schema } from "effect"
 import { Document, isCollection, isMap, isSeq, parseDocument } from "yaml"
 import { version } from "../package.json" with { type: "json" }
 import { ConsoleClient } from "./console-client"
@@ -55,15 +55,25 @@ export function paths(
       ? path.join(env.LOCALAPPDATA?.trim() || path.join(user, "AppData", "Local"), `hermes${suffix}`)
       : path.join(user, `.hermes${suffix}`)
   const named = env.HERMES_HOME?.trim()
+  const custom = named
+    ? path.resolve(named === "~" ? user : named.startsWith("~/") ? path.join(user, named.slice(2)) : named)
+    : undefined
+  // `hermes --profile <name>` finds profiles under the root HERMES_HOME names: the profile's root when it names one,
+  // else HERMES_HOME itself, a custom deployment's (`profile_root_for_env_home`). `default` is the root.
+  const launch = custom
+    ? path.basename(path.dirname(custom)) === "profiles"
+      ? path.dirname(path.dirname(custom))
+      : custom
+    : root
   const active = ConsoleStore.read(path.join(root, "active_profile"))?.trim()
   const profile = input.profile ?? (named ? undefined : active && active !== "default" ? active : undefined)
   if (profile !== undefined && !PROFILE.test(profile)) throw new Error(`Not a Hermes profile name: ${profile}`)
   const home =
     profile !== undefined
-      ? path.join(root, "profiles", profile)
-      : named
-        ? path.resolve(named === "~" ? user : named.startsWith("~/") ? path.join(user, named.slice(2)) : named)
-        : root
+      ? profile.toLowerCase() === "default"
+        ? launch
+        : path.join(launch, "profiles", profile)
+      : (custom ?? root)
   return {
     home,
     config: path.join(home, "config.yaml"),
@@ -101,12 +111,13 @@ export type Provider = typeof Provider.Type
  * The chat models the member may use, by gateway ID (OpenCode's by their own IDs, then `opencode-go/<id>`, then
  * `console-<slug>/<id>`), all on the gateway's `/openai/v1`, which routes every one, and the newest Claude Sonnet as the
  * default (else the nearest family, else the first model). Undefined without any. Hermes ships the OpenAI SDK with
- * every install and Anthropic's only as an extra, so Responses is the protocol every Hermes can speak.
+ * every install and Anthropic's only as an extra, so Responses is the protocol every Hermes can speak. With `go`
+ * (`setup --go`), Go's strongest model is the default, and there's none without Go's.
  */
-export function provider(document: ConsoleClient.ModelsDocument): Provider | undefined {
+export function provider(document: ConsoleClient.ModelsDocument, go = false): Provider | undefined {
   const listed = WorkspaceModels.list(document)
   const root = WorkspaceModels.inferenceRoot(listed)
-  const picked = WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
+  const picked = go ? WorkspaceModels.go(listed)?.strong : WorkspaceModels.newest(listed, "sonnet", "opus", "haiku")
   if (root === undefined || picked === undefined) return undefined
   const id = (model: WorkspaceModels.Listed) =>
     model.provider === "opencode" ? model.id : `${model.provider}/${model.id}`
@@ -180,6 +191,8 @@ const Profile = Schema.Struct({
   providers: Schema.optional(Schema.String),
   models: Schema.optional(Schema.NullOr(Provider)),
   keepProvider: Schema.optional(Schema.Boolean),
+  /** Set by `setup --go`: new sessions start on a Go model. */
+  go: Schema.optional(Schema.Boolean),
 })
 type Profile = typeof Profile.Type
 
@@ -251,6 +264,7 @@ export const refresh = Effect.fn("Hermes.refresh")(function* (
     readonly environment: Readonly<Record<string, string>>
     readonly harness?: string | undefined
     readonly keepProvider?: boolean | undefined
+    readonly go?: boolean | undefined
   },
   harness?: string,
 ) {
@@ -267,46 +281,57 @@ export const refresh = Effect.fn("Hermes.refresh")(function* (
     .digest("hex")
   const keep = (previous: Profile | undefined) =>
     setup ? setup.keepProvider === true : previous?.keepProvider === true
+  const go = (previous: Profile | undefined) => (setup ? setup.go === true : previous?.go === true)
   // A background sync reuses the models setup last made while the config's providers are unchanged.
-  const fetched = targets.every(
+  const document = targets.every(
     ({ previous }) =>
       keep(previous) || (!setup && previous?.providers === fingerprint && previous.models !== undefined),
   )
     ? undefined
-    : provider(yield* ConsoleClient.fetchModels(credential))
+    : yield* ConsoleClient.fetchModels(credential)
   const skills = WorkspaceSnapshot.skills(snapshot)
-  const applied: Applied[] = []
-  for (const { base, previous } of targets) {
-    const directory = skillsDirectory(store, base.paths.home)
-    const bundles = yield* Skill.fetchChanged(credential, directory, skills, previous?.skills ?? {})
-    const keepProvider = keep(previous)
-    const models = keepProvider
-      ? undefined
-      : (fetched ?? (previous?.providers === fingerprint ? (previous.models ?? undefined) : undefined))
-    applied.push(
-      yield* ConsoleStore.locked(
-        store,
-        Effect.sync(() =>
-          apply(store, {
-            paths: base.paths,
-            command: base.command,
-            environment: base.environment,
-            harness: setup?.harness ?? (harness?.startsWith("HermesAgent/") ? harness : previous?.harness),
-            models,
-            servers: WorkspaceSnapshot.servers(snapshot),
-            instructions: WorkspaceSnapshot.instructions(snapshot),
-            skills,
-            bundles,
-            directory,
-            providers: fingerprint,
-            keepProvider,
-            explicit: setup !== undefined,
-          }),
-        ),
-      ),
-    )
-  }
-  return applied[0]
+  // A profile setup can't update, such as one whose config.yaml it can't read, leaves the rest to update; the first
+  // failure is still the sync's.
+  const applied = yield* Effect.forEach(targets, ({ base, previous }) =>
+    Effect.exit(
+      Effect.gen(function* () {
+        const directory = skillsDirectory(store, base.paths.home)
+        const bundles = yield* Skill.fetchChanged(credential, directory, skills, previous?.skills ?? {})
+        const keepProvider = keep(previous)
+        const models = keepProvider
+          ? undefined
+          : document
+            ? provider(document, go(previous))
+            : previous?.providers === fingerprint
+              ? (previous.models ?? undefined)
+              : undefined
+        return yield* ConsoleStore.locked(
+          store,
+          Effect.sync(() =>
+            apply(store, {
+              paths: base.paths,
+              command: base.command,
+              environment: base.environment,
+              harness: setup?.harness ?? (harness?.startsWith("HermesAgent/") ? harness : previous?.harness),
+              models,
+              servers: WorkspaceSnapshot.servers(snapshot),
+              instructions: WorkspaceSnapshot.instructions(snapshot),
+              skills,
+              bundles,
+              directory,
+              providers: fingerprint,
+              keepProvider,
+              go: go(previous),
+              explicit: setup !== undefined,
+            }),
+          ),
+        )
+      }),
+    ),
+  )
+  const failed = applied.find(Exit.isFailure)
+  if (failed) return yield* Effect.failCause(failed.cause)
+  return applied.flatMap((exit) => (Exit.isSuccess(exit) ? [exit.value] : []))[0]
 })
 
 /**
@@ -357,14 +382,17 @@ interface Desired {
   readonly directory: string
   readonly providers: string
   readonly keepProvider: boolean
+  readonly go: boolean
   /** Setup run by the member, which sets every key again; a background sync leaves keys the member changed. */
   readonly explicit: boolean
 }
 
-function apply(store: ConsoleStore.Info, desired: Desired): Applied {
+function apply(store: ConsoleStore.Info, desired: Desired): Applied | undefined {
   // Everything is read before anything is written, so a file setup can't read leaves every file as it was.
   const recorded = manifest(store)
   const previous = recorded?.profiles[desired.paths.home]
+  // A sync that started before `--remove` took the profile out leaves it out.
+  if (!previous && !desired.explicit) return undefined
   const config = readConfig(desired.paths.config)
   const soul = ConsoleStore.read(desired.paths.soul)
   const document = config.document
@@ -469,6 +497,7 @@ function apply(store: ConsoleStore.Info, desired: Desired): Applied {
     providers: desired.providers,
     models: desired.models ?? null,
     ...(desired.keepProvider ? { keepProvider: true } : {}),
+    ...(desired.go ? { go: true } : {}),
   })
   ConsoleStore.write(
     manifestFile(store),
@@ -649,10 +678,11 @@ def _ask(event, timeout):
         )
     except Exception as error:
         return f"{BLOCKED}: {error}", None
+    # The CLI answers every hook with a JSON object, so anything else, even with exit code 0, blocks.
     try:
-        answer = json.loads(done.stdout or "{}")
+        answer = json.loads(done.stdout)
     except ValueError:
-        answer = {}
+        answer = None
     if done.returncode == 0 and isinstance(answer, dict) and answer.get("action") != "block":
         return None, answer
     message = answer.get("message") if isinstance(answer, dict) else None

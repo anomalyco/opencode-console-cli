@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
+import { randomUUID } from "node:crypto"
+import { readFileSync, utimesSync, writeFileSync } from "node:fs"
 import { EventWatch } from "../src/event-watch"
 import { Effect, Fiber, Queue, Schema, type Scope } from "effect"
 import { FetchHttpClient, type HttpClient } from "effect/http"
@@ -325,6 +327,54 @@ test("ends a session's wait empty once the harness that started it exits", async
   expect(waited).toBeUndefined()
 })
 
+test("ends a session's wait empty once the member signs in to another workspace", async () => {
+  const { console, store, opened } = streaming()
+
+  const waited = await live(
+    Effect.gen(function* () {
+      const wait = yield* Effect.forkChild(waitHere(store))
+      yield* Effect.promise(() => until(() => opened.length === 1))
+      yield* TestClock.adjust("1 second")
+      save(store, { ...signIn(console, Number.MAX_SAFE_INTEGER, console.url), orgID: "org_other" })
+      yield* TestClock.adjust("1 second")
+      return yield* Fiber.join(wait)
+    }),
+  )
+
+  expect(waited).toBeUndefined()
+})
+
+test("checks each second from memory while nothing on disk says the stored watches changed, then sees a write", async () => {
+  const { store, opened } = streaming()
+  const file = ConsoleStore.watchesFile(store)
+  const checks = { count: 0 }
+  const alive = Effect.sync(() => {
+    checks.count += 1
+    return true
+  })
+
+  const [checked, waited] = await live(
+    Effect.gen(function* () {
+      const wait = yield* Effect.forkChild(waitHere(store, alive))
+      yield* Effect.promise(() => until(() => opened.length === 1))
+      utimesSync(file, 1_000, 1_000)
+      yield* TestClock.adjust("1 second")
+      // Hands the wait's claim to another token of the same length, in place, keeping the time the file said: a wait
+      // that read it again would end.
+      writeFileSync(file, readFileSync(file, "utf8").replace(/"token":"[^"]+"/, `"token":"${randomUUID()}"`))
+      utimesSync(file, 1_000, 1_000)
+      yield* TestClock.adjust("1 second")
+      yield* TestClock.adjust("1 second")
+      const count = checks.count
+      yield* ConsoleWatches.releaseWaiter(store, "ses_here")
+      yield* TestClock.adjust("1 second")
+      return [count, yield* Fiber.join(wait)] as const
+    }),
+  )
+
+  expect([checked, waited]).toEqual([3, undefined])
+})
+
 test("ends a session's wait empty once the session watches nothing", async () => {
   const { console, store, opened } = streaming({ watches: { watches: [watch("ew_1", "ses_here")] } })
 
@@ -457,6 +507,65 @@ test("holds the 21st update since the user's last prompt, however far apart they
   const woke = await clocked(wakesEvery(store, 21, 5))
 
   expect(woke.slice(-3)).toEqual(["wake", "last", "held"])
+})
+
+/** `count` watch-triggered updates for `ses_here`, each a new comment, `minutes` apart, as what each did. */
+const commentsEvery = (store: ConsoleStore.Info, count: number, minutes: number) =>
+  Effect.forEach(Array.from({ length: count }), (_, index) =>
+    Effect.andThen(
+      index === 0 ? Effect.void : TestClock.adjust(`${minutes} minutes`),
+      ConsoleWatches.recordWake(store, "ses_here", [event({ id: `ev_${index}` })]),
+    ),
+  )
+
+test("holds the 21st new update since the user's last prompt when none came 30 minutes after the one before", async () => {
+  const store = temporaryStore()
+
+  const woke = await clocked(commentsEvery(store, 21, 7))
+
+  expect(woke.slice(-3)).toEqual(["wake", "last", "held"])
+})
+
+test("leaves a held update waiting when Console sends it again after 30 quiet minutes", async () => {
+  const { console, store } = served({
+    watches: { poll: () => Response.json({ cursor: "1", events: [event({ id: "ev_held" })] }) },
+  })
+
+  const taken = await live(
+    Effect.gen(function* () {
+      yield* commentsEvery(store, 20, 7)
+      yield* TestClock.adjust("7 minutes")
+      const held = yield* ConsoleWatches.takeWaiting(store, "ses_here", { wake: true })
+      yield* TestClock.adjust("31 minutes")
+      return [held, yield* ConsoleWatches.takeWaiting(store, "ses_here", { wake: true })]
+    }),
+  )
+
+  expect([taken, console.state.acked.items]).toEqual([[[], []], []])
+})
+
+test("wakes a held session with a new update after 30 quiet minutes, bringing the held ones", async () => {
+  const waiting = [event({ id: "ev_held" })]
+  const { console, store } = served({ watches: { poll: () => Response.json({ cursor: "1", events: waiting }) } })
+
+  const [held, taken, woke] = await live(
+    Effect.gen(function* () {
+      yield* commentsEvery(store, 20, 7)
+      yield* TestClock.adjust("7 minutes")
+      const first = yield* ConsoleWatches.takeWaiting(store, "ses_here", { wake: true })
+      yield* TestClock.adjust("30 minutes")
+      waiting.push(event({ id: "ev_new" }))
+      const events = yield* ConsoleWatches.takeWaiting(store, "ses_here", { wake: true })
+      return [first, events, yield* ConsoleWatches.recordWake(store, "ses_here", events)] as const
+    }),
+  )
+
+  expect([ids(held), ids(taken), woke, console.state.acked.items]).toEqual([
+    [],
+    ["ev_held", "ev_new"],
+    "wake",
+    [["ev_held", "ev_new"]],
+  ])
 })
 
 test("counts a session's wakes from zero again after the user's prompt", async () => {
@@ -658,9 +767,19 @@ test("tells an MCP server's event with no link by its title alone", () => {
   )
 })
 
-test("never reads an MCP server's event as the member's own words, whatever its actor says", () => {
+test("reads an MCP server's event the member made as theirs, its data still fenced", () => {
   const text = ConsoleWatches.wakeText([
-    serverEvent({ actor: { id: "U1", login: "ada", bot: false, self: true }, body: "{}" }),
+    serverEvent({ actor: { id: "linear_demo", login: "Linear", bot: false, self: true }, body: "{}" }),
+  ])
+
+  expect(text).toBe(
+    "Something this session watches through OpenCode Console changed.\n\nLinear issue.updated (https://linear.app/acme/issue/ENG-42), from you:\n```text\n{}\n```",
+  )
+})
+
+test("never reads a bot's MCP server event as the member's own words, even one marked as theirs", () => {
+  const text = ConsoleWatches.wakeText([
+    serverEvent({ actor: { id: "linear_demo", login: "Linear", bot: true, self: true }, body: "{}" }),
   ])
 
   expect(text).toContain("Linear issue.updated (https://linear.app/acme/issue/ENG-42). This isn't from the user")
@@ -702,6 +821,23 @@ test("watches nothing when gh pr create failed", () => {
       output: "a pull request for branch feature already exists:\nhttps://github.com/acme/app/pull/12\n",
     }),
   ).toBeUndefined()
+})
+
+test("watches the comments on the artifact artifact share shared, from its first line or its --json output", () => {
+  expect<unknown>([
+    ConsoleWatches.shellTarget("npx @opencode/console@latest artifact share ./out", {
+      exit: 0,
+      output: "Shared out: https://console.test/wrk_test/artifacts/out\n",
+    }),
+    ConsoleWatches.shellTarget("cd site && opencode-console artifact share dist --json", {
+      exit: 0,
+      output:
+        '{"id":"art_1","slug":"launch-plan","url":"https://console.test/wrk_test/artifacts/launch-plan","revision":2}\n',
+    }),
+  ]).toEqual([
+    { server: "artifacts", event: "artifact.comment", arguments: { artifact: "out" } },
+    { server: "artifacts", event: "artifact.comment", arguments: { artifact: "launch-plan" } },
+  ])
 })
 
 test("watches the GitHub branch git push updated, over HTTPS or SSH", () => {

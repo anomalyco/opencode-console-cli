@@ -104,6 +104,33 @@ export function modified(file: string) {
 }
 
 /**
+ * `compute`, answered again from its last run while none of `files` changed on disk since: each file's inode, size and
+ * modification time, or its absence. `write` replaces a file with a new one, so every write is a change, however soon
+ * after the last. A change made while `compute` reads only makes the next call run it again.
+ */
+export function unchanged<A, E, R>(files: ReadonlyArray<string>, compute: Effect.Effect<A, E, R>) {
+  const memo: { last?: { readonly stamp: string; readonly value: A } } = {}
+  return Effect.gen(function* () {
+    const stamp = files.map(version).join("|")
+    if (memo.last?.stamp === stamp) return memo.last.value
+    const value = yield* compute
+    memo.last = { stamp, value }
+    return value
+  })
+}
+
+/** Whatever changes when `file` is written, replaced or removed; empty when it can't be found or read. */
+function version(file: string) {
+  try {
+    const stat = statSync(file, { bigint: true, throwIfNoEntry: false })
+    return stat === undefined ? "" : `${stat.ino}:${stat.size}:${stat.mtimeNs}`
+  } catch (error) {
+    if (unreachable(error)) return ""
+    throw error
+  }
+}
+
+/**
  * Replaces `file` in one step, readable only by this user, so a process reading it at the same time sees the old or
  * the new contents, never a partial write.
  */

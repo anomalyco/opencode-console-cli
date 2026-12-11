@@ -100,12 +100,14 @@ function member(input: {
     collect: (stats: unknown) => {
       served.stats = stats
     },
-    /** Setup, with `--keep-provider` when `keepProvider`, from a shell with `shell` as its environment. */
-    run: (options: { readonly keepProvider?: boolean; readonly shell?: Record<string, string> } = {}) =>
+    /** Setup, with `--keep-provider` or `--go` when asked, from a shell with `shell` as its environment. */
+    run: (
+      options: { readonly keepProvider?: boolean; readonly go?: boolean; readonly shell?: Record<string, string> } = {},
+    ) =>
       synced(
         ClaudeCode.refresh(
           store,
-          { paths, command, harness: "claude-cli/2.1.318", keepProvider: options.keepProvider },
+          { paths, command, harness: "claude-cli/2.1.318", keepProvider: options.keepProvider, go: options.go },
           options.shell ?? {},
         ),
       ),
@@ -370,6 +372,118 @@ test("checks every tool call and prompt with a hook that blocks when it fails, b
     UserPromptExpansion: [{ hooks: [{ ...policy, timeout: 30, onFailure: "block" }] }],
     SessionStart: [{ hooks: [{ ...policy, timeout: 10 }] }],
   })
+})
+
+// A workspace with Zen's Claude models and a Go subscription, as `GET /api/v1/models` lists them.
+const goWorkspace = {
+  opencode: {
+    models: {
+      "claude-opus-5-5": entry("claude-opus-5-5", {
+        release_date: "2026-11-01",
+      }),
+      "claude-sonnet-5-5": entry("claude-sonnet-5-5", {
+        release_date: "2026-11-01",
+      }),
+      "claude-haiku-5-5": entry("claude-haiku-5-5", {
+        release_date: "2026-11-01",
+      }),
+    },
+  },
+  "opencode-go": {
+    name: "OpenCode Go",
+    models: {
+      "glm-5.4": entry("glm-5.4"),
+      "claude-haiku-5-5": entry("claude-haiku-5-5"),
+      "deepseek-v4.1-flash": entry("deepseek-v4.1-flash"),
+      "kimi-k3.1-pro": entry("kimi-k3.1-pro"),
+      "glm-5.3": entry("glm-5.3"),
+      "hy4-flash": entry("hy4-flash"),
+    },
+  },
+}
+
+test("with --go, points opus and sonnet at Go's strongest models and haiku at its fastest", () => {
+  expect(ClaudeCode.models(goWorkspace, true)?.tiers).toEqual({
+    opus: "opencode-go/glm-5.3",
+    sonnet: "opencode-go/kimi-k3.1-pro",
+    haiku: "opencode-go/hy4-flash",
+  })
+})
+
+test("with --go, /model says which Go models need the Global region", () => {
+  const options = ClaudeCode.models(goWorkspace, true)?.options
+  expect(options?.find((option) => option.model === "opencode-go/deepseek-v4.1-flash")?.description).toBe(
+    "OpenCode Go · needs Global region",
+  )
+  expect(options?.find((option) => option.model === "opencode-go/glm-5.3")?.description).toBe("OpenCode Go")
+})
+
+test("with --go, /model lists Go's models alone, those that need the Global region too", () => {
+  expect(ClaudeCode.models(goWorkspace, true)?.options.map((option) => option.model)).toEqual([
+    "opencode-go/glm-5.4",
+    "opencode-go/claude-haiku-5-5",
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/kimi-k3.1-pro",
+    "opencode-go/glm-5.3",
+    "opencode-go/hy4-flash",
+  ])
+  expect(ClaudeCode.models(goWorkspace)?.options.map((option) => option.model)).toContain("claude-opus-5-5")
+})
+
+test("with --go, no slot takes a model that needs the Global region, and only such models means none", () => {
+  const go = (models: Record<string, Record<string, unknown>>) =>
+    ClaudeCode.models({ opencode: goWorkspace.opencode, "opencode-go": { models } }, true)
+
+  expect(go({ "deepseek-v4.1-flash": entry("deepseek-v4.1-flash"), "glm-5.3": entry("glm-5.3") })?.tiers).toEqual({
+    opus: "opencode-go/glm-5.3",
+    sonnet: "opencode-go/glm-5.3",
+    haiku: "opencode-go/glm-5.3",
+  })
+  expect(
+    go({ "deepseek-v4-pro": entry("deepseek-v4-pro"), "deepseek-v4.1-flash": entry("deepseek-v4.1-flash") }),
+  ).toBeUndefined()
+})
+
+test("with --go, a slot whose Go models are all missing takes Go's first model, and no Go means no models", () => {
+  expect(
+    ClaudeCode.models(
+      {
+        ...goWorkspace,
+        "opencode-go": {
+          models: {
+            "glm-5.4": entry("glm-5.4"),
+            "hy4-flash": entry("hy4-flash"),
+          },
+        },
+      },
+      true,
+    )?.tiers,
+  ).toEqual({
+    opus: "opencode-go/glm-5.4",
+    sonnet: "opencode-go/glm-5.4",
+    haiku: "opencode-go/hy4-flash",
+  })
+  expect(ClaudeCode.models({ opencode: goWorkspace.opencode }, true)).toBeUndefined()
+})
+
+test("setup --go starts Claude Code on a Go model, keeps it through syncs, and setup without --go takes it back", async () => {
+  const claude = member({ models: goWorkspace })
+
+  await claude.run({ go: true })
+  await claude.sync()
+
+  expect(json(claude.paths.settings).env).toMatchObject({
+    ANTHROPIC_MODEL: "opencode-go/glm-5.3",
+    ANTHROPIC_DEFAULT_OPUS_MODEL: "opencode-go/glm-5.3",
+    ANTHROPIC_DEFAULT_SONNET_MODEL: "opencode-go/kimi-k3.1-pro",
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: "opencode-go/hy4-flash",
+  })
+
+  await claude.run()
+
+  const env = json(claude.paths.settings).env
+  expect(env).not.toHaveProperty("ANTHROPIC_MODEL")
+  expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("claude-haiku-5-5")
 })
 
 test("with event watches, adds the watch tools' server and hooks that watch, wake and stop waiting", async () => {

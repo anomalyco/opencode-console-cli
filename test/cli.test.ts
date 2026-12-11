@@ -74,6 +74,53 @@ test("passes its self-test: decides an allowed call and a denied compound comman
   expect(result).toEqual({ stdout: `opencode-console ${version} self-test ok\n`, stderr: "", code: 0 })
 })
 
+test("artifact --help prints only that command's usage and exits 0", async () => {
+  const { root } = home()
+  const usage = (lines: string[]) => `${lines.join("\n")}\n`
+
+  const results = await Promise.all([
+    cli(root, ["artifact", "--help"]),
+    cli(root, ["artifact", "share", "--help"]),
+    cli(root, ["artifact", "secret", "--help"]),
+    cli(root, ["artifact", "logs", "--help"]),
+  ])
+
+  expect(results).toEqual([
+    {
+      stdout: usage([
+        "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
+        "                                     [--replace]",
+        "       opencode-console artifact pull <name> [dir] [--revision <n>] [--force]",
+        "       opencode-console artifact list | delete <name> | logs <name> [--since 1h]",
+        "       opencode-console artifact secret set|delete <name> <SECRET> | secret list <name>",
+      ]),
+      stderr: "",
+      code: 0,
+    },
+    {
+      stdout: usage([
+        "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
+        "                                     [--replace]",
+      ]),
+      stderr: "",
+      code: 0,
+    },
+    {
+      stdout: usage([
+        "Usage: opencode-console artifact secret set|delete <name> <SECRET>",
+        "       opencode-console artifact secret list <name>",
+      ]),
+      stderr: "",
+      code: 0,
+    },
+    {
+      stdout: usage(["Usage: opencode-console artifact logs <name> [--since 1h]"]),
+      stderr: "",
+      code: 0,
+    },
+  ])
+})
+
 test("signs in, decides tool calls with the workspace policy, prints a token and signs out", async () => {
   const { root } = home()
   const console = serve({ config: () => Response.json({ policies }) })
@@ -537,6 +584,30 @@ test("Claude Code's PostToolUse hook watches the branch a Bash git push updated,
   ])
 })
 
+test("Claude Code's PostToolUse hook watches the comments on the artifact a Bash artifact share shared", async () => {
+  const { root } = home()
+  const { console } = watchingConsole(root)
+  const share = claudeHook("PostToolUse", {
+    tool_name: "Bash",
+    tool_input: { command: "npx @opencode/console artifact share ./out --name launch-plan" },
+    tool_response: { stdout: "Shared launch-plan: https://console.test/wrk_test/artifacts/launch-plan\n", stderr: "" },
+  })
+
+  const hook = await cli(root, ["hook", "claude-code"], { stdin: share })
+
+  expect([hook.code, console.state.created]).toEqual([
+    0,
+    [
+      {
+        sessionID: "ses_claude",
+        server: "artifacts",
+        event: "artifact.comment",
+        arguments: { artifact: "launch-plan" },
+      },
+    ],
+  ])
+})
+
 test("Claude Code's PostToolUse hook tells Claude why Console refused to watch the branch a git push updated", async () => {
   const { root } = home()
   watchingConsole(root, {
@@ -617,6 +688,68 @@ describe("setup claude-code", () => {
     expect(token).toEqual({ code: 0, stdout: "access-1\n" })
     expect(headers).toEqual({ code: 0, stdout: '{"authorization":"Bearer ocgw_day"}\n' })
     expect(hook.code).toBe(2)
+  })
+
+  test("--go starts Claude Code on Go's models, and refuses a workspace without Go", async () => {
+    const { root } = home()
+    const api = (base: string) => ({ api: { anthropic: { base_url: `http://127.0.0.1/inference/${base}/v1` } } })
+    // The Go models the workspace lists, which later runs narrow to those that need the Global region, then none.
+    const subscription = { go: ["glm-5.3", "kimi-k3.1-pro", "hy4-flash", "deepseek-v4.1-flash"] }
+    const goModels = () =>
+      Response.json({
+        opencode: { models: { "claude-opus-5-5": api("anthropic") } },
+        ...(subscription.go.length > 0
+          ? {
+              "opencode-go": {
+                name: "OpenCode Go",
+                models: Object.fromEntries(subscription.go.map((id) => [id, api("go")])),
+              },
+            }
+          : {}),
+      })
+    const env = isolated(root)
+    await cli(root, ["login", "--server", serve({ config: () => Response.json(gateway), models: goModels }).url], {
+      env,
+    })
+
+    const conflict = await cli(root, ["setup", "claude-code", "--go", "--keep-provider"], { env })
+    const setup = await cli(root, ["setup", "claude-code", "--go"], { env })
+    const settings = JSON.parse(readFileSync(path.join(env.HOME, ".claude", "settings.json"), "utf8"))
+
+    expect(conflict.stderr).toBe(
+      "--keep-provider works with claude-code, codex, hermes and openclaw, and not with --go\n",
+    )
+    expect(setup.stdout).toContain(
+      "4 models in /model; opus is opencode-go/glm-5.3, sonnet opencode-go/kimi-k3.1-pro, haiku opencode-go/hy4-flash",
+    )
+    expect(settings.env.ANTHROPIC_MODEL).toBe("opencode-go/glm-5.3")
+
+    subscription.go = ["deepseek-v4.1-flash", "deepseek-v4-pro"]
+    const globalOnly = await cli(root, ["setup", "claude-code", "--go"], { env })
+
+    expect([globalOnly.code, globalOnly.stderr]).toEqual([
+      1,
+      "This workspace's OpenCode Go models all need the Global region. Select Global in the workspace's privacy settings, or drop --go.\n",
+    ])
+
+    subscription.go = []
+    const lapsed = await cli(root, ["setup", "claude-code", "--go"], { env })
+
+    expect([lapsed.code, lapsed.stderr]).toEqual([
+      1,
+      "OpenCode Go isn't available for this workspace anymore; run setup without --go to use other models.\n",
+    ])
+
+    const { root: other } = home()
+    const otherEnv = isolated(other)
+    await cli(other, ["login", "--server", serve({ config: () => Response.json(gateway), models }).url], {
+      env: otherEnv,
+    })
+
+    const refused = await cli(other, ["setup", "claude-code", "--go"], { env: otherEnv })
+
+    expect(refused.stderr).toBe("This workspace has no OpenCode Go models for you. Subscribe to Go, or drop --go.\n")
+    expect(existsSync(path.join(otherEnv.HOME, ".claude", "settings.json"))).toBe(false)
   })
 
   describe("with the member's own settings turning hooks off", () => {
@@ -1206,6 +1339,139 @@ describe("setup deepseek-harness", () => {
   })
 })
 
+describe("setup openclaw", () => {
+  const models = () =>
+    Response.json({
+      opencode: { name: "Acme / OpenCode", models: { "claude-sonnet-4-6": { name: "Claude Sonnet 4.6" } } },
+      "opencode-go": { name: "Acme / OpenCode Go", models: { "kimi-k3": { name: "Kimi K3" } } },
+    })
+  const isolated = (root: string, bin = "") => ({
+    HOME: path.join(root, "home"),
+    PATH: `${bin ? `${bin}:` : ""}/usr/bin:/bin`,
+    OPENCLAW_STATE_DIR: path.join(root, "home", ".openclaw"),
+  })
+
+  test("names OpenClaw's own sign-in for each of the workspace's catalogs when OpenClaw isn't on PATH", async () => {
+    const { root } = home()
+    const console = serve({ config: () => Response.json({ policies }), models })
+    const env = isolated(root)
+    await cli(root, ["login", "--server", console.url], { env })
+
+    const setup = await cli(root, ["setup", "openclaw"], { env })
+
+    expect(setup.code).toBe(0)
+    expect(setup.stderr).toContain("openclaw models auth login --provider opencode --method oauth")
+    expect(setup.stderr).toContain("openclaw models auth login --provider opencode-go --method oauth")
+    expect(setup.stderr).toContain("openclaw plugins install @openclaw/opencode-provider")
+  })
+
+  test("names the install by its profile in the commands it prints, and sets a starter model where none is named", async () => {
+    const { root } = home()
+    const console = serve({ config: () => Response.json({ policies }), models })
+    const env = { HOME: path.join(root, "home"), PATH: "/usr/bin:/bin" }
+    await cli(root, ["login", "--server", console.url], { env })
+
+    const setup = await cli(root, ["setup", "openclaw", "--profile", "work"], { env })
+
+    expect(setup.code).toBe(0)
+    expect(setup.stderr).toContain("openclaw --profile work plugins install @openclaw/opencode-provider")
+    expect(setup.stderr).toContain(
+      "openclaw --profile work models auth login --provider opencode --method oauth --set-default\n",
+    )
+    expect(setup.stderr).toContain("openclaw --profile work models auth login --provider opencode-go --method oauth\n")
+    expect(setup.stdout).toContain("restart a running one with openclaw --profile work gateway restart.")
+  })
+
+  test("with --go, signs OpenClaw in to Go only and starts new sessions on Go's model", async () => {
+    const { root } = home()
+    const console = serve({ config: () => Response.json({ policies }), models })
+    const bin = path.join(root, "bin")
+    mkdirSync(bin, { recursive: true })
+    const log = path.join(root, "openclaw.log")
+    // Stands in for OpenClaw, signed in to Go already, and records each call.
+    writeFileSync(
+      path.join(bin, "openclaw"),
+      `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\ncase "$*" in\n  *"--version"*) echo "OpenClaw 2026.11.7" ;;\n  *"auth list"*) echo '{"profiles":[{"id":"opencode-go:default"}]}' ;;\nesac\n`,
+      { mode: 0o755 },
+    )
+    const env = isolated(root, bin)
+    await cli(root, ["login", "--server", console.url], { env })
+
+    const setup = await cli(root, ["setup", "openclaw", "--go"], { env })
+
+    expect(setup.code).toBe(0)
+    expect(setup.stdout).toContain("OpenClaw's opencode-go provider")
+    expect(setup.stdout).toContain("new sessions start on opencode-go/kimi-k3")
+    const calls = readFileSync(log, "utf8")
+    expect(calls).toContain("models set opencode-go/kimi-k3")
+    expect(calls).not.toContain("--provider opencode ")
+
+    // Stands in for `models set`, which the fake OpenClaw doesn't write.
+    const config = path.join(env.OPENCLAW_STATE_DIR, "openclaw.json")
+    const written = JSON.parse(readFileSync(config, "utf8"))
+    writeFileSync(config, JSON.stringify({ ...written, agents: { defaults: { model: "opencode-go/kimi-k3" } } }))
+    const removed = await cli(root, ["setup", "openclaw", "--remove"], { env })
+
+    expect(removed.stdout).toContain(
+      "OpenClaw still starts new sessions on opencode-go/kimi-k3; pick another with `openclaw models set <provider/model>`.",
+    )
+  })
+
+  test("with --go and OpenClaw not on PATH, names only Go's sign-in and the command that picks Go's model", async () => {
+    const { root } = home()
+    const console = serve({ config: () => Response.json({ policies }), models })
+    const env = isolated(root)
+    await cli(root, ["login", "--server", console.url], { env })
+
+    const setup = await cli(root, ["setup", "openclaw", "--go"], { env })
+
+    expect(setup.stderr).toContain("openclaw models auth login --provider opencode-go --method oauth\n")
+    expect(setup.stderr).not.toContain("--provider opencode --method")
+    expect(setup.stderr).toContain(
+      "Then start new sessions on OpenCode Go with: openclaw models set opencode-go/kimi-k3",
+    )
+  })
+
+  test("says OpenClaw's Gateway goes unchecked without OPENCODE_API_KEY when setup used only the key", async () => {
+    const { root } = home()
+    const console = serve({ config: () => Response.json({ policies }), models })
+    const env = { ...isolated(root), OPENCODE_CONSOLE_SERVER: console.url }
+
+    const keyOnly = await cli(root, ["setup", "openclaw"], { env: { ...env, OPENCODE_API_KEY: "oc_sk_ci" } })
+    await cli(root, ["login", "--server", console.url], { env })
+    const signedIn = await cli(root, ["setup", "openclaw"], { env: { ...env, OPENCODE_API_KEY: "oc_sk_ci" } })
+
+    expect(keyOnly.code).toBe(0)
+    expect(keyOnly.stderr).toContain("its tool calls go unchecked")
+    expect(signedIn.stderr).not.toContain("its tool calls go unchecked")
+  })
+
+  test("asks OpenClaw which sign-ins it holds, for the install setup connected, and names only the missing one", async () => {
+    const { root } = home()
+    const console = serve({ config: () => Response.json({ policies }), models })
+    const bin = path.join(root, "bin")
+    mkdirSync(bin, { recursive: true })
+    const log = path.join(root, "openclaw.log")
+    // Stands in for OpenClaw: signed in to Zen only, and records each call with the install it was pointed at.
+    writeFileSync(
+      path.join(bin, "openclaw"),
+      `#!/bin/sh\necho "$OPENCLAW_STATE_DIR $*" >> ${JSON.stringify(log)}\ncase "$*" in\n  *"--version"*) echo "OpenClaw 2026.11.7" ;;\n  *"auth list --provider opencode --json"*) echo '{"profiles":[{"id":"opencode:default"}]}' ;;\n  *"auth list"*) echo '{"profiles":[]}' ;;\nesac\n`,
+      { mode: 0o755 },
+    )
+    const env = isolated(root, bin)
+    await cli(root, ["login", "--server", console.url], { env })
+
+    const setup = await cli(root, ["setup", "openclaw"], { env })
+
+    expect(setup.code).toBe(0)
+    expect(setup.stderr).toContain("openclaw models auth login --provider opencode-go --method oauth")
+    expect(setup.stderr).not.toContain("--provider opencode --method")
+    expect(readFileSync(log, "utf8")).toContain(
+      `${env.OPENCLAW_STATE_DIR} models auth list --provider opencode-go --json`,
+    )
+  })
+})
+
 describe("setup hermes", () => {
   const models = () =>
     Response.json({
@@ -1290,6 +1556,46 @@ describe("setup hermes", () => {
       ])
     },
   )
+
+  test.skipIf(!python)(
+    "writes a plugin that blocks a tool call the CLI answers with exit code 0 but nothing else",
+    async () => {
+      const { root } = home()
+      const console = serve({ config: () => Response.json(workspace), models })
+      const env = isolated(root)
+      await cli(root, ["login", "--server", console.url], { env })
+      await cli(root, ["setup", "hermes"], { env })
+      const plugin = path.join(hermesOf(root), "plugins", "opencode-console", "__init__.py")
+      writeFileSync(
+        plugin,
+        readFileSync(plugin, "utf8").replace(/^COMMAND = .*$/m, `COMMAND = ${JSON.stringify([Bun.which("true")])}`),
+      )
+
+      const result = await callPlugin(
+        root,
+        env,
+        'plugin.on_pre_tool_call(tool_name="terminal", args={"command": "ls"})',
+      )
+
+      expect(JSON.parse(result.stdout)).toEqual([
+        { action: "block", message: "opencode-console couldn't check this, so it was blocked" },
+      ])
+    },
+  )
+
+  test("says Hermes's gateway goes unchecked without OPENCODE_API_KEY when setup used only the key", async () => {
+    const { root } = home()
+    const console = serve({ config: () => Response.json(workspace), models })
+    const env = { ...isolated(root), OPENCODE_CONSOLE_SERVER: console.url }
+
+    const keyOnly = await cli(root, ["setup", "hermes"], { env: { ...env, OPENCODE_API_KEY: "oc_sk_ci" } })
+    await cli(root, ["login", "--server", console.url], { env })
+    const signedIn = await cli(root, ["setup", "hermes"], { env: { ...env, OPENCODE_API_KEY: "oc_sk_ci" } })
+
+    expect(keyOnly.code).toBe(0)
+    expect(keyOnly.stderr).toContain("their tool calls go unchecked")
+    expect(signedIn.stderr).not.toContain("their tool calls go unchecked")
+  })
 
   test.skipIf(!python)("writes a plugin that blocks every tool call when the CLI can't answer", async () => {
     const { root } = home()
