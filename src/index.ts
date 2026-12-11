@@ -35,6 +35,10 @@ const parsed = parseArgs({
     replace: { type: "boolean" },
     revision: { type: "string" },
     force: { type: "boolean" },
+    private: { type: "boolean" },
+    public: { type: "boolean" },
+    build: { type: "boolean" },
+    since: { type: "string" },
   },
 })
 const command = parsed.positionals[0]
@@ -1259,23 +1263,33 @@ function instructionsAndSkills(instructions: number, skills: readonly string[]) 
 }
 
 /**
- * Shares a local folder as one of the workspace's artifacts, pulls one's files, lists them, or deletes one. A harness
- * that runs `artifact share` in its shell watches the shared artifact's comments for the session
- * (`ConsoleWatches.shellTarget`), which reads the first line printed here or the `--json` output's `slug`.
+ * Shares a local folder as one of the workspace's artifacts, pulls one's files, lists them, deletes one, or sets an
+ * app's secrets and reads its logs. A harness that runs `artifact share` in its shell watches the shared artifact's
+ * comments for the session (`ConsoleWatches.shellTarget`), which reads the first line printed here or the `--json`
+ * output's `slug`.
  */
 async function artifact() {
+  // `secret set|delete <name> <SECRET>` and `secret list <name>` take the artifact and the secret after the action.
   const [, action, target, ...rest] = parsed.positionals
   const valid =
     action === "pull"
       ? target !== undefined && rest.length <= 1
-      : rest.length === 0 &&
-        (action === "list" ? target === undefined : (action === "share" || action === "delete") && target !== undefined)
+      : action === "secret"
+        ? rest.length === (target === "list" ? 1 : target === "set" || target === "delete" ? 2 : -1)
+        : action === "share"
+          ? target !== undefined && rest.length === 0 && !(flags.private === true && flags.public === true)
+          : rest.length === 0 &&
+            (action === "list"
+              ? target === undefined
+              : (action === "delete" || action === "logs") && target !== undefined)
   if (!valid) {
     process.stderr.write(
       [
-        "Usage: opencode-console artifact share <folder> [--name <name>] [--ttl 7d] [--replace]",
+        "Usage: opencode-console artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d]",
+        "                                     [--replace]",
         "       opencode-console artifact pull <name> [dir] [--revision <n>] [--force]",
-        "       opencode-console artifact list | delete <name>",
+        "       opencode-console artifact list | delete <name> | logs <name> [--since 1h]",
+        "       opencode-console artifact secret set|delete <name> <SECRET> | secret list <name>",
         "",
       ].join("\n"),
     )
@@ -1327,8 +1341,51 @@ async function artifact() {
     print(deleted, `Deleted ${deleted.deleted}`)
     return 0
   }
+  if (action === "secret") {
+    const [app, secret] = [rest[0]!, rest[1]!]
+    if (target === "list") {
+      const secrets = await withConsole(Artifact.secrets(store, app))
+      print({ secrets }, secrets.length === 0 ? "No secrets" : secrets.map((one) => one.name).join("\n"))
+      return 0
+    }
+    if (target === "delete") {
+      const deleted = await withConsole(Artifact.deleteSecret(store, app, secret))
+      print(deleted, `Deleted ${deleted.deleted}`)
+      return 0
+    }
+    // Piped, so a value never shows on screen or stays in the shell's history.
+    const pipe = `Pipe the value in: printf %s "$VALUE" | npx @opencode/console artifact secret set ${app} ${secret}\n`
+    const value = process.stdin.isTTY ? "" : (await stdin()).replace(/\r?\n$/, "")
+    if (value === "") {
+      process.stderr.write(pipe)
+      return 1
+    }
+    const set = await withConsole(Artifact.setSecret(store, app, secret, value))
+    print(set, `Set ${set.name} on ${app}`)
+    return 0
+  }
+  if (action === "logs") {
+    const logs = await withConsole(Artifact.logs(store, target!, flag("since")))
+    print(
+      { logs },
+      logs.length === 0
+        ? "Nothing logged"
+        : logs
+            .map((line) =>
+              [line.at, line.level, ...(line.revision === null ? [] : [`r${line.revision}`]), line.message].join(" "),
+            )
+            .join("\n"),
+    )
+    return 0
+  }
   const shared = await withConsole(
-    Artifact.share(store, target!, { name: flag("name"), ttl: flag("ttl"), replace: flags.replace === true }),
+    Artifact.share(store, target!, {
+      name: flag("name"),
+      ttl: flag("ttl"),
+      replace: flags.replace === true,
+      visibility: flags.private === true ? "private" : flags.public === true ? "public" : undefined,
+      build: flags.build === true,
+    }),
   )
   print(
     shared,
@@ -1336,6 +1393,8 @@ async function artifact() {
       shared.updated
         ? `Updated ${shared.slug} (revision ${shared.revision}): ${shared.url}`
         : `Shared ${shared.slug}: ${shared.url}`,
+      shared.visibility === "public" ? "Public: anyone with the link" : "Private: your workspace",
+      shared.appUrl ? `App: ${shared.appUrl}` : undefined,
       expires(shared.expiresAt),
       shared.watching ? "A session is watching its comments" : undefined,
     ]
@@ -1858,9 +1917,12 @@ Connect coding agents to an OpenCode Console workspace: its models, MCP servers,
 Usage: opencode-console <command> [options]
 
 Commands:
-  artifact share <folder> [--name <name>] [--ttl 7d] [--replace]
+  artifact share <folder> [--name <name>] [--private | --public] [--build] [--ttl 7d] [--replace]
                           Share a folder with an index.md or index.html as one of the workspace's
-                          artifacts and print its link. --ttl takes hours, days or weeks (12h, 7d,
+                          artifacts and print its link. An app's folder (an artifact.json, or a
+                          Wrangler project, built and bundled first with --build) deploys its server
+                          code and storage. --private or --public picks who opens a new one (the
+                          workspace's default otherwise); --ttl takes hours, days or weeks (12h, 7d,
                           2w); --replace shares over a teammate's artifact of the same name; --json
                           prints JSON. In a git checkout, it notes the remote, branch and commit
   artifact pull <name> [dir] [--revision <n>] [--force]
@@ -1869,6 +1931,13 @@ Commands:
   artifact list [--json]  List the workspace's artifacts
   artifact delete <name> [--json]
                           Delete an artifact you shared (owners and admins can delete any)
+  artifact secret set <name> <SECRET>
+                          Set an app's secret, its value piped in, which its server code reads on
+                          env. Secret commands use your own login, never OPENCODE_API_KEY
+  artifact secret list|delete <name> [SECRET]
+                          List an app's secrets by name, or delete one
+  artifact logs <name> [--since 1h]
+                          What an app's server code logged, newest first (up to 24h back)
   setup <claude-code|pi|codex|deepseek-harness|hermes|openclaw>
                           Sign in if needed and set up Claude Code, Pi, Codex, DeepSeek Harness,
                           Hermes Agent or OpenClaw to use the workspace (--remove undoes it). --go

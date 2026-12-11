@@ -12,7 +12,7 @@ import {
 import os from "node:os"
 import path from "node:path"
 import { Artifact } from "../src/artifact"
-import { serveConsole } from "./support/console"
+import { save, serveConsole, signIn } from "./support/console"
 
 // `artifact share | pull | list | delete` run as their own process, as a harness's shell runs them, against a Console served
 // over real HTTP whose artifact routes stand in for the Console API's.
@@ -41,10 +41,15 @@ function folder(files: Record<string, string | Uint8Array>) {
   return root
 }
 
-async function cli(server: string, args: string[], cwd?: string) {
-  const root = directory()
+/** Runs the CLI with a key; `root` holds its data directory, `stdin` is piped in. */
+async function cli(
+  server: string,
+  args: string[],
+  options: { readonly cwd?: string; readonly stdin?: string; readonly root?: string } = {},
+) {
+  const root = options.root ?? directory()
   const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/index.ts"), ...args], {
-    cwd: cwd ?? root,
+    cwd: options.cwd ?? root,
     env: {
       ...process.env,
       OPENCODE_API_KEY: "key-1",
@@ -53,7 +58,7 @@ async function cli(server: string, args: string[], cwd?: string) {
       XDG_DATA_HOME: path.join(root, "data"),
       XDG_CACHE_HOME: path.join(root, "cache"),
     },
-    stdin: "ignore",
+    stdin: options.stdin === undefined ? "ignore" : new TextEncoder().encode(options.stdin),
     stdout: "pipe",
     stderr: "pipe",
   })
@@ -63,6 +68,16 @@ async function cli(server: string, args: string[], cwd?: string) {
     child.exited,
   ])
   return { stdout, stderr, code }
+}
+
+/** A data directory for `cli` holding the member's own sign-in to `console`, beside the key `cli` gives it. */
+function signedIn(console: ReturnType<typeof serve>) {
+  const root = directory()
+  save(
+    { data: path.join(root, "data", "opencode-console"), cache: path.join(root, "cache", "opencode-console"), env: {} },
+    signIn(console, Number.MAX_SAFE_INTEGER, console.url),
+  )
+  return root
 }
 
 const digest = (text: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(text).digest("hex")
@@ -78,7 +93,10 @@ test("shares a folder's files without its dotfiles, and prints the link", async 
 
   const shared = await cli(console.url, ["artifact", "share", dir])
 
-  expect([shared.code, shared.stdout]).toEqual([0, "Shared demo: https://console.test/wrk_test/artifacts/demo\n"])
+  expect([shared.code, shared.stdout]).toEqual([
+    0,
+    "Shared demo: https://console.test/wrk_test/artifacts/demo\nPrivate: your workspace\n",
+  ])
   expect(console.state.published).toEqual([
     {
       title: "Launch plan",
@@ -95,7 +113,7 @@ test("names the artifact as Console does, with one dash for each run of other ch
 
   const shared = await cli(console.url, ["artifact", "share", folder({ "index.html": "<p>hi</p>" }), "--name", "A - B"])
 
-  expect(shared.stdout).toBe("Shared a-b: https://console.test/wrk_test/artifacts/a-b\n")
+  expect(shared.stdout.split("\n")[0]).toBe("Shared a-b: https://console.test/wrk_test/artifacts/a-b")
 })
 
 test("uploads a file once however many paths hold it, and a re-share only the files that changed", async () => {
@@ -119,7 +137,7 @@ test("says a re-share updated the artifact, and when a session watches its comme
   const again = await cli(console.url, ["artifact", "share", dir])
 
   expect(again.stdout).toBe(
-    "Updated demo (revision 2): https://console.test/wrk_test/artifacts/demo\nA session is watching its comments\n",
+    "Updated demo (revision 2): https://console.test/wrk_test/artifacts/demo\nPrivate: your workspace\nA session is watching its comments\n",
   )
 })
 
@@ -259,7 +277,7 @@ test("pulls the latest revision into ./<name>, fetching only the files the listi
   await cli(console.url, ["artifact", "share", folder({ "index.html": "<p>hi</p>", "assets/logo.png": png })])
   const cwd = directory()
 
-  const pulled = await cli(console.url, ["artifact", "pull", "demo"], cwd)
+  const pulled = await cli(console.url, ["artifact", "pull", "demo"], { cwd })
 
   const dir = path.join(cwd, "demo")
   expect([pulled.code, pulled.stdout.replace(/into .*\n/, "into <dir>\n")]).toEqual([
@@ -281,7 +299,7 @@ test("shares a Markdown folder titled by its first heading, and pulls its PNG ba
   ])
   const cwd = directory()
 
-  await cli(console.url, ["artifact", "pull", "demo"], cwd)
+  await cli(console.url, ["artifact", "pull", "demo"], { cwd })
 
   expect(console.state.published.map((body) => body.title)).toEqual(["Launch plan"])
   expect(readFileSync(path.join(cwd, "demo/img/chart.png"))).toEqual(Buffer.from(png))
@@ -370,4 +388,159 @@ test("refuses a file whose bytes don't match the listing's SHA-256, writing noth
     "logo.png doesn't match its SHA-256; nothing was written\n",
     false,
   ])
+})
+
+test("shares an app from its artifact.json: its assets as files, its bundle and migrations as server files", async () => {
+  const console = serve({ artifacts: { visibility: "private" } })
+  const manifest = {
+    assets: "dist",
+    server: "server.js",
+    bindings: [{ name: "DB", kind: "sqlite", migrations: ["migrations"] }],
+  }
+  const dir = folder({
+    "artifact.json": JSON.stringify(manifest),
+    "dist/index.html": "<title>Notes</title>",
+    "server.js": "export default {}",
+    "migrations/0001_init.sql": "CREATE TABLE notes (id INTEGER);",
+    "notes.md": "not shared",
+  })
+
+  const shared = await cli(console.url, ["artifact", "share", dir, "--public"])
+
+  expect([shared.code, shared.stdout]).toEqual([
+    0,
+    "Shared demo: https://console.test/wrk_test/artifacts/demo\nPublic: anyone with the link\nApp: https://demo.artifacts.test/\n",
+  ])
+  expect(console.state.published).toEqual([
+    {
+      title: "Notes",
+      files: [{ path: "index.html", sha256: digest("<title>Notes</title>") }],
+      serverFiles: [
+        { path: "server.js", sha256: digest("export default {}") },
+        { path: "migrations/0001_init.sql", sha256: digest("CREATE TABLE notes (id INTEGER);") },
+      ],
+      manifest: { ...manifest, spa: false, crons: [] },
+      visibility: "public",
+    },
+  ])
+  expect(console.state.prepared[0]).toMatchObject({ manifest: { ...manifest, spa: false, crons: [] } })
+  expect(console.state.uploads).toContain(digest("CREATE TABLE notes (id INTEGER);"))
+})
+
+test("follows the workspace's default visibility without --private or --public, and says which it got", async () => {
+  const console = serve({ artifacts: { visibility: "public" } })
+  const dir = folder({ "index.md": "# Hi" })
+
+  const shared = await cli(console.url, ["artifact", "share", dir])
+  const again = await cli(console.url, ["artifact", "share", dir])
+  const kept = await cli(console.url, ["artifact", "share", dir, "--name", "kept", "--private"])
+
+  expect([shared, again, kept].map((run) => run.stdout.split("\n")[1])).toEqual([
+    "Public: anyone with the link",
+    "Public: anyone with the link",
+    "Private: your workspace",
+  ])
+  expect(console.state.prepared.map((body) => body.visibility)).toEqual([undefined, undefined, "private"])
+  expect(console.state.published.map((body) => body.visibility)).toEqual(["public", undefined, "private"])
+})
+
+test("says plainly when Console refuses to change a shared artifact's visibility", async () => {
+  const console = serve({ artifacts: { visibility: "private" } })
+  const dir = folder({ "index.md": "# Hi" })
+  await cli(console.url, ["artifact", "share", dir])
+
+  const changed = await cli(console.url, ["artifact", "share", dir, "--public"])
+
+  expect([changed.code, changed.stderr]).toEqual([
+    1,
+    "demo is private. Change who can open it on its page in Console.\n",
+  ])
+})
+
+test("prints an app's own address when it runs server code or is public, never for a private page", async () => {
+  const console = serve({ artifacts: { visibility: "private" } })
+  const app = folder({ "artifact.json": JSON.stringify({ server: "server.js" }), "server.js": "export default {}" })
+
+  const server = await cli(console.url, ["artifact", "share", app, "--name", "server"])
+  const page = await cli(console.url, ["artifact", "share", folder({ "index.md": "# Hi" }), "--name", "page"])
+
+  expect([server.stdout, page.stdout]).toEqual([
+    "Shared server: https://console.test/wrk_test/artifacts/server\nPrivate: your workspace\nApp: https://server.artifacts.test/\n",
+    "Shared page: https://console.test/wrk_test/artifacts/page\nPrivate: your workspace\n",
+  ])
+})
+
+test("refuses a share asked to be both private and public", async () => {
+  const console = serve()
+
+  const shared = await cli(console.url, ["artifact", "share", folder({ "index.md": "# Hi" }), "--private", "--public"])
+
+  expect(shared.code).toBe(1)
+  expect(console.state.prepared).toEqual([])
+})
+
+test("sets an app's secret from stdin with the member's own sign-in, never the key it's given", async () => {
+  const console = serve()
+  await cli(console.url, ["artifact", "share", folder({ "index.md": "# App" })])
+
+  const set = await cli(console.url, ["artifact", "secret", "set", "demo", "API_KEY"], {
+    stdin: "s3cret\n",
+    root: signedIn(console),
+  })
+
+  expect([set.code, set.stdout, set.stderr]).toEqual([0, "Set API_KEY on demo\n", ""])
+  expect(console.state.secrets.get("demo")?.get("API_KEY")).toBe("s3cret")
+})
+
+test("lists an app's secrets by name, and deletes one", async () => {
+  const console = serve()
+  await cli(console.url, ["artifact", "share", folder({ "index.md": "# App" })])
+  const root = signedIn(console)
+  await cli(console.url, ["artifact", "secret", "set", "demo", "API_KEY"], { stdin: "one", root })
+  await cli(console.url, ["artifact", "secret", "set", "demo", "TOKEN"], { stdin: "two", root })
+
+  const deleted = await cli(console.url, ["artifact", "secret", "delete", "demo", "TOKEN"], { root })
+  const listed = await cli(console.url, ["artifact", "secret", "list", "demo"], { root })
+
+  expect([deleted.stdout, listed.stdout]).toEqual(["Deleted TOKEN\n", "API_KEY\n"])
+})
+
+test("refuses an app's secrets without the member's own sign-in, though it has a key, asking Console nothing", async () => {
+  const console = serve()
+  await cli(console.url, ["artifact", "share", folder({ "index.md": "# App" })])
+  const before = console.state.requests.length
+
+  const set = await cli(console.url, ["artifact", "secret", "set", "demo", "API_KEY"], { stdin: "s3cret" })
+
+  expect([set.code, set.stderr]).toEqual([
+    1,
+    "An app's secrets take your own sign-in, never an API key. Run `npx @opencode/console login` first.\n",
+  ])
+  expect([console.state.requests.length, console.state.secrets.size]).toEqual([before, 0])
+})
+
+test("asks for a secret's value piped in when stdin holds none", async () => {
+  const console = serve()
+
+  const set = await cli(console.url, ["artifact", "secret", "set", "demo", "API_KEY"], {
+    stdin: "",
+    root: signedIn(console),
+  })
+
+  expect([set.code, set.stderr]).toEqual([
+    1,
+    'Pipe the value in: printf %s "$VALUE" | npx @opencode/console artifact secret set demo API_KEY\n',
+  ])
+})
+
+test("prints what an app logged, newest first, as far back as asked, with no gap where a line has no revision", async () => {
+  const console = serve()
+  await cli(console.url, ["artifact", "share", folder({ "index.md": "# App" })])
+
+  const read = await cli(console.url, ["artifact", "logs", "demo", "--since", "2h"])
+  const wrong = await cli(console.url, ["artifact", "logs", "demo", "--since", "2d"])
+
+  expect(read.stdout).toBe("2026-12-10T12:01:00.000Z error r2 boom\n2026-12-10T12:00:00.000Z log started\n")
+  expect([wrong.code, wrong.stderr]).toEqual([1, "--since takes 1m to 24h, like 30m or 6h\n"])
+  expect(console.state.logReads).toEqual([120])
 })

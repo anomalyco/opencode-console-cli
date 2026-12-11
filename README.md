@@ -163,6 +163,10 @@ DeepSeek Harness session that runs `artifact share` watches the artifact's comme
 updates do. When the folder is in a git checkout, the share notes its `origin` remote (without any credentials in it),
 branch and commit, which Console keeps with the revision.
 
+A new artifact follows the workspace's default for who can open it unless you pass `--private` (the workspace's
+members) or `--public` (anyone with the link). The share says which it got. Sharing again keeps it as it is; change it
+on the artifact's page in Console.
+
 ```sh
 npx @opencode/console artifact pull launch-plan --revision 3
 ```
@@ -170,6 +174,34 @@ npx @opencode/console artifact pull launch-plan --revision 3
 `artifact pull <name> [dir]` writes an artifact's latest files, or `--revision`'s, into `dir` (`./<name>` by default).
 The folder must be new or empty unless you pass `--force`. Every file is checked against its SHA-256 before anything is
 written.
+
+### Share an app
+
+```sh
+npx @opencode/console artifact share ./notes --build
+```
+
+When the workspace runs apps, a folder with an `artifact.json` shares as one, as OpenCode shares it: its `assets` folder
+is served, and its `server` bundle and each binding's `migrations` deploy as server code and storage, never served. A
+Wrangler project (`wrangler.json`, `wrangler.jsonc` or `wrangler.toml`) shares too. Its `main` is bundled by the
+project's own Wrangler, after its `build` script if it has one, and only with `--build`, since both run the project's
+code. They run without your `OPENCODE_API_KEY` or `CLOUDFLARE_API_TOKEN`, and must bundle to exactly one module. The
+CLI reads `main`, `assets`, D1, KV and R2 bindings and cron triggers, never an account, route or resource ID. It refuses
+`vars` (use secrets), bindings an app can't have, an `.assetsignore`, an assets folder that holds the server code,
+config or migrations, and any configured path or file that leads outside the folder. The share prints the app's own
+address too, once it runs server code or is public.
+
+```sh
+printf %s "$STRIPE_KEY" | npx @opencode/console artifact secret set notes STRIPE_KEY
+npx @opencode/console artifact secret list notes
+npx @opencode/console artifact logs notes --since 6h
+```
+
+`artifact secret set <name> <SECRET>` sets a secret the app's server code reads on `env`, taking the value piped in,
+never from the terminal. `secret list` names an app's secrets, and `secret delete` removes one. The secret commands
+use your own sign-in and ignore `OPENCODE_API_KEY`, as Console sets secrets for no key. `artifact logs <name>` prints
+what the app's server code logged, newest first, an hour back by default and up to a day with `--since` (`30m`,
+`6h`). Whoever shared an app, and the workspace's owners and admins, manage its secrets.
 
 ## Updates
 

@@ -94,8 +94,12 @@ export const login = Effect.fn("ConsoleCredentials.login")(function* (
  * may already have rotated, and runs detached: a caller that stops waiting can't cancel a rotation the Console may
  * already have accepted before the new tokens are saved.
  */
-export const fresh = Effect.fn("ConsoleCredentials.fresh")(function* (store: ConsoleStore.Info) {
-  const current = read(store)
+export const fresh = Effect.fn("ConsoleCredentials.fresh")(function* (
+  store: ConsoleStore.Info,
+  /** The stored device sign-in alone, `OPENCODE_API_KEY` ignored. */
+  device = false,
+) {
+  const current = device ? stored(store) : read(store)
   if (!current || current.type === "key" || !(yield* expiring(current))) return current
   const rotation = yield* ConsoleStore.locked(
     store,

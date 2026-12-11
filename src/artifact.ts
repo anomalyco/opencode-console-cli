@@ -2,10 +2,11 @@ export * as Artifact from "./artifact"
 
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
-import { Data, Effect, Option } from "effect"
+import { Data, Effect, Option, Schema } from "effect"
 import { HttpClientResponse } from "effect/http"
+import { ArtifactApp } from "./artifact-app"
 import { ConsoleClient } from "./console-client"
 import { Contract } from "./contract"
 import { ConsoleCredentials } from "./credentials"
@@ -30,29 +31,44 @@ const MAX_TTL_SECONDS = 365 * 86_400
 /** What stopped a command, in words for the person or agent that ran it. */
 export class Failed extends Data.TaggedError("Artifact.Failed")<{ readonly message: string }> {}
 
-/** The folder's files to share: it needs an index.html or an index.md, dotfiles are skipped, and Console's limits hold. */
-export function collect(folder: string, name?: string) {
+/**
+ * The folder's files to share. An app (an `artifact.json` or a Wrangler project, `ArtifactApp`) shares its assets as
+ * files and its server bundle and migrations as server files; any other folder needs an index.html or an index.md and
+ * shares every file. Dotfiles are skipped, and Console's limits hold.
+ */
+export function collect(
+  folder: string,
+  name?: string,
+  options: { readonly build?: boolean; readonly run?: ArtifactApp.Run } = {},
+) {
   const root = path.resolve(folder)
-  const page = ["index.html", "index.md"].find((file) => existsSync(path.join(root, file)))
-  if (!page) throw new Failed({ message: `${root} has no index.html or index.md` })
-  const paths = readdirSync(root, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"))
-    .filter((file) => !file.split("/").some((part) => part.startsWith(".")))
-    .sort()
-  if (paths.length > MAX_FILES)
-    throw new Failed({ message: `The folder has ${paths.length} files; keep a share to ${MAX_FILES}` })
-  const sizes = paths.map((file) => statSync(path.join(root, file)).size)
-  const big = paths.find((_, index) => sizes[index]! > MAX_FILE_BYTES)
-  if (big) throw new Failed({ message: `${big} is over 25 MB, the per-file limit` })
+  const app = ArtifactApp.read(root, options)
+  const listed =
+    app?.files ?? ArtifactApp.listFiles(root).map((file) => ({ path: file, absolutePath: path.join(root, file) }))
+  const page = ["index.html", "index.md"].find((file) => listed.some((one) => one.path === file))
+  if (!page && app === undefined) throw new Failed({ message: `${root} has no index.html or index.md` })
+  if (listed.length > MAX_FILES)
+    throw new Failed({ message: `The folder has ${listed.length} files; keep a share to ${MAX_FILES}` })
+  const all = [...listed, ...(app?.serverFiles ?? [])]
+  const sizes = all.map((file) => statSync(file.absolutePath).size)
+  const big = all.find((_, index) => sizes[index]! > MAX_FILE_BYTES)
+  if (big) throw new Failed({ message: `${big.path} is over 25 MB, the per-file limit` })
   const total = sizes.reduce((sum, size) => sum + size, 0)
   if (total > MAX_BYTES)
     throw new Failed({ message: `The folder is ${(total / 1024 / 1024).toFixed(1)} MB; keep a share under 100 MB` })
-  const files = paths.map((file) => {
-    const bytes = readFileSync(path.join(root, file))
-    return { path: file, bytes, sha256: createHash("sha256").update(bytes).digest("hex") }
-  })
-  const text = readFileSync(path.join(root, page), "utf8")
+  const read = (file: ArtifactApp.File) => {
+    const bytes = readFileSync(file.absolutePath)
+    return { path: file.path, bytes, sha256: sha256(bytes) }
+  }
+  const files = listed.map(read)
+  const shared = {
+    slug: slugify(name ?? path.basename(root)),
+    files,
+    serverFiles: (app?.serverFiles ?? []).map(read),
+    manifest: app?.manifest,
+  }
+  if (!page) return { ...shared, title: undefined }
+  const text = files.find((file) => file.path === page)!.bytes.toString("utf8")
   // An HTML page's `<title>`; a Markdown page's first `# heading`, its emphasis and code marks dropped.
   const title = (
     page === "index.html"
@@ -61,7 +77,7 @@ export function collect(folder: string, name?: string) {
   )
     ?.slice(0, 200)
     .trim()
-  return { slug: slugify(name ?? path.basename(root)), title: title || undefined, files }
+  return { ...shared, title: title || undefined }
 }
 
 // Lowercase letters, digits and single dashes, as Console names an artifact.
@@ -130,31 +146,52 @@ export function remoteOf(repo: string) {
 export const share = Effect.fnUntraced(function* (
   store: ConsoleStore.Info,
   folder: string,
-  options: { readonly name?: string | undefined; readonly ttl?: string | undefined; readonly replace?: boolean } = {},
+  options: {
+    readonly name?: string | undefined
+    readonly ttl?: string | undefined
+    readonly replace?: boolean
+    /** Who opens a new one; the workspace's default when absent. An update keeps the one it has. */
+    readonly visibility?: typeof Contract.ArtifactVisibility.Type | undefined
+    /** Runs a Wrangler project's build and bundling, its own code, first. */
+    readonly build?: boolean
+  } = {},
 ) {
   const collected = yield* attempt(() => ({
-    ...collect(folder, options.name),
+    ...collect(folder, options.name, { build: options.build === true }),
     ttl: options.ttl === undefined ? undefined : ttlSeconds(options.ttl),
     source: source(folder),
   }))
   const credential = yield* signedIn(store)
   const replace = options.replace ? { replace: true } : {}
+  const manifest = collected.manifest === undefined ? {} : { manifest: collected.manifest }
+  const sized = (file: { readonly path: string; readonly sha256: string; readonly bytes: Uint8Array }) => ({
+    path: file.path,
+    sha256: file.sha256,
+    bytes: file.bytes.length,
+  })
   const prepared = yield* call(
     credential,
     "POST",
     "/api/artifacts/prepare",
     {
       slug: collected.slug,
-      files: collected.files.map((file) => ({ path: file.path, sha256: file.sha256, bytes: file.bytes.length })),
+      files: collected.files.map(sized),
+      ...(collected.serverFiles.length === 0 ? {} : { serverFiles: collected.serverFiles.map(sized) }),
+      ...manifest,
+      ...(options.visibility === undefined ? {} : { visibility: options.visibility }),
       ...replace,
     } satisfies typeof Contract.ArtifactPrepare.Type,
     collected.slug,
   ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(Contract.ArtifactPrepared)), Effect.scoped)
   const missing = new Set(prepared.missing)
+  // Console names a default only for a new artifact; an update keeps the visibility it has.
+  const visibility =
+    options.visibility ??
+    (Schema.is(Contract.ArtifactVisibility)(prepared.defaultVisibility) ? prepared.defaultVisibility : undefined)
   // Two files with the same bytes upload once.
-  const uploads = [...new Map(collected.files.map((file) => [file.sha256, file])).values()].filter((file) =>
-    missing.has(file.sha256),
-  )
+  const uploads = [
+    ...new Map([...collected.files, ...collected.serverFiles].map((file) => [file.sha256, file])).values(),
+  ].filter((file) => missing.has(file.sha256))
   yield* Effect.forEach(
     uploads,
     (file) =>
@@ -170,12 +207,102 @@ export const share = Effect.fnUntraced(function* (
       files: collected.files.map((file) => ({ path: file.path, sha256: file.sha256 })),
       ...(collected.ttl === undefined ? {} : { ttlSeconds: collected.ttl }),
       ...(collected.source ? { source: collected.source } : {}),
+      ...(collected.serverFiles.length === 0
+        ? {}
+        : { serverFiles: collected.serverFiles.map((file) => ({ path: file.path, sha256: file.sha256 })) }),
+      ...manifest,
+      ...(visibility === undefined ? {} : { visibility }),
       ...replace,
     } satisfies typeof Contract.ArtifactPublish.Type,
     collected.slug,
   ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(Contract.ArtifactPublished)), Effect.scoped)
-  return { ...published, files: collected.files.length, uploaded: uploads.length }
+  const shown = published.visibility ?? "private"
+  return {
+    ...published,
+    // A Console before apps says none, and keeps every artifact private.
+    visibility: shown,
+    // Its own address, where it's served: for server code or a public artifact; a private page opens in Console.
+    appUrl: collected.manifest?.server !== undefined || shown === "public" ? published.originUrl : undefined,
+    files: collected.files.length,
+    uploaded: uploads.length,
+  }
 })
+
+/** An app's secrets by name, which its sharer and the workspace's owners and admins manage. */
+export const secrets = Effect.fnUntraced(function* (store: ConsoleStore.Info, name: string) {
+  const slug = yield* attempt(() => slugify(name))
+  const listed = yield* call(
+    yield* signedIn(store, true),
+    "GET",
+    `/api/artifacts/${slug}/secrets`,
+    undefined,
+    slug,
+    `No artifact named ${slug}`,
+  ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(Contract.ArtifactSecrets)), Effect.scoped)
+  return listed.secrets
+})
+
+/** Sets an app's secret, which its server code reads on `env`, on its live Worker too. */
+export const setSecret = Effect.fnUntraced(function* (
+  store: ConsoleStore.Info,
+  name: string,
+  secret: string,
+  value: string,
+) {
+  const slug = yield* attempt(() => slugify(name))
+  const valid = yield* attempt(() => secretName(secret))
+  return yield* call(
+    yield* signedIn(store, true),
+    "PUT",
+    `/api/artifacts/${slug}/secrets/${valid}`,
+    { value },
+    slug,
+    `No artifact named ${slug}`,
+  ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(Contract.ArtifactSecret)), Effect.scoped)
+})
+
+export const deleteSecret = Effect.fnUntraced(function* (store: ConsoleStore.Info, name: string, secret: string) {
+  const slug = yield* attempt(() => slugify(name))
+  const valid = yield* attempt(() => secretName(secret))
+  yield* call(
+    yield* signedIn(store, true),
+    "DELETE",
+    `/api/artifacts/${slug}/secrets/${valid}`,
+    undefined,
+    slug,
+    `No artifact named ${slug}`,
+  ).pipe(Effect.scoped)
+  return { deleted: valid }
+})
+
+/** What an app's server code logged in the last `since` (`30m`, `6h`; an hour by default, a day at most), newest first. */
+export const logs = Effect.fnUntraced(function* (store: ConsoleStore.Info, name: string, since?: string) {
+  const slug = yield* attempt(() => slugify(name))
+  const minutes = since === undefined ? undefined : yield* attempt(() => sinceMinutes(since))
+  const read = yield* call(
+    yield* signedIn(store),
+    "GET",
+    `/api/artifacts/${slug}/logs${minutes === undefined ? "" : `?minutes=${minutes}`}`,
+    undefined,
+    slug,
+    `No artifact named ${slug}`,
+  ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(Contract.ArtifactLogs)), Effect.scoped)
+  return read.logs
+})
+
+function secretName(name: string) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))
+    throw new Failed({ message: "A secret's name is a JavaScript identifier, such as API_KEY" })
+  return name
+}
+
+/** `30m` or `6h`, in minutes, up to the day Console reads logs back. */
+function sinceMinutes(since: string) {
+  const match = /^(\d+)([mh])$/.exec(since)
+  const minutes = match ? Number(match[1]) * (match[2] === "h" ? 60 : 1) : 0
+  if (minutes < 1 || minutes > 24 * 60) throw new Failed({ message: "--since takes 1m to 24h, like 30m or 6h" })
+  return minutes
+}
 
 /** The workspace's live artifacts. */
 export const list = Effect.fnUntraced(function* (store: ConsoleStore.Info) {
@@ -303,11 +430,15 @@ function attempt<A>(body: () => A) {
   })
 }
 
-const signedIn = Effect.fnUntraced(function* (store: ConsoleStore.Info) {
-  const credential = yield* ConsoleCredentials.fresh(store)
-  if (!credential)
-    return yield* new Failed({ message: "Not signed in. Run `npx @opencode/console login` or set OPENCODE_API_KEY." })
-  return credential
+/** The caller's credential; with `device`, their own sign-in alone, as Console takes an app's secrets from no key. */
+const signedIn = Effect.fnUntraced(function* (store: ConsoleStore.Info, device = false) {
+  const credential = yield* ConsoleCredentials.fresh(store, device)
+  if (credential) return credential
+  return yield* new Failed({
+    message: device
+      ? "An app's secrets take your own sign-in, never an API key. Run `npx @opencode/console login` first."
+      : "Not signed in. Run `npx @opencode/console login` or set OPENCODE_API_KEY.",
+  })
 })
 
 // The response when the Console took the request, otherwise what it said. `slug` names the artifact a 403 or 409 is
@@ -322,7 +453,9 @@ function call(
 ) {
   return ConsoleClient.send(credential, method, path, body).pipe(
     Effect.flatMap((response) =>
-      response.status < 300 ? Effect.succeed(response) : refused(response, method, slug, notFound),
+      response.status < 300
+        ? Effect.succeed(response)
+        : refused(response, method, slug, notFound, /^\/api\/artifacts\/[^/]+\/(secrets|logs)\b/.test(path)),
     ),
   )
 }
@@ -332,6 +465,8 @@ function refused(
   method: string,
   slug: string | undefined,
   notFound: string | undefined,
+  // An app's secrets and logs, which only its sharer and the workspace's owners and admins manage.
+  manage: boolean,
 ) {
   return HttpClientResponse.schemaBodyJson(Contract.ArtifactProblem)(response).pipe(
     Effect.option,
@@ -345,9 +480,11 @@ function refused(
             : (body?.message ??
               (response.status === 403 && method === "DELETE"
                 ? `Only the person who shared ${slug}, or a workspace owner or admin, can delete it`
-                : response.status !== 404
-                  ? `OpenCode Console answered ${response.status}`
-                  : (notFound ?? "Artifacts are off for this OpenCode Console workspace")))
+                : response.status === 403 && manage
+                  ? `Only the person who shared ${slug}, or a workspace owner or admin, can manage its secrets and logs`
+                  : response.status !== 404
+                    ? `OpenCode Console answered ${response.status}`
+                    : (notFound ?? "Artifacts are off for this OpenCode Console workspace")))
       return Effect.fail(new Failed({ message }))
     }),
   )
