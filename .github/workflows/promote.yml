@@ -130,6 +130,10 @@ jobs:
         with:
           ref: ${{ needs.check.outputs.sha }}
           ssh-key: ${{ secrets.PROMOTE_DEPLOY_KEY }}
+          # git needs production's history to see the push is a fast-forward: all commits, no files.
+          fetch-depth: 0
+          filter: tree:0
+          sparse-checkout: .github
       - name: Fast-forward production
         env:
           SHA: ${{ needs.check.outputs.sha }}
