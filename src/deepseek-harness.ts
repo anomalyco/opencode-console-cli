@@ -58,6 +58,14 @@ export const SERVICE = "opencodeConsole"
  */
 export const MCP_SERVICE = "opencodeConsoleMcp"
 
+const ModelCompat = Schema.Struct({
+  allowEmptySignature: Schema.optional(Schema.Boolean),
+  forceAdaptiveThinking: Schema.optional(Schema.Boolean),
+  requiresReasoningContentOnAssistantMessages: Schema.optional(Schema.Boolean),
+  thinkingFormat: Schema.optional(Schema.String),
+})
+type ModelCompat = typeof ModelCompat.Type
+
 /** One model route as `@deepseek-ai/dsh-llm-pi-ai` configures it (`providers.<id>`). */
 export const Route = Schema.Struct({
   displayName: Schema.String,
@@ -73,6 +81,8 @@ export const Route = Schema.Struct({
       contextWindow: Schema.optional(Schema.Number),
       maxTokens: Schema.optional(Schema.Number),
       input: Schema.Array(Schema.Literals(["text", "image"])),
+      reasoningEfforts: Schema.optional(Schema.Record(Schema.String, Schema.NullOr(Schema.String))),
+      compat: Schema.optional(ModelCompat),
     }),
   ),
 })
@@ -118,7 +128,9 @@ export function routes(document: ConsoleClient.ModelsDocument): Record<string, R
         ...(api === "openai-completions"
           ? { compat: { supportsDeveloperRole: false, maxTokensField: "max_tokens" } }
           : {}),
-        models: models.map((item) => model(item, same || provider === "opencode" ? item.id : `${provider}/${item.id}`)),
+        models: models.map((item) =>
+          model(item, same || provider === "opencode" ? item.id : `${provider}/${item.id}`, api),
+        ),
       }
       return [[provider, route]]
     }),
@@ -145,9 +157,12 @@ function native(listed: WorkspaceModels.Listed) {
   return protocol && url ? { api: protocols[protocol], url } : undefined
 }
 
-function model(listed: WorkspaceModels.Listed, id: string): Route["models"][number] {
+function model(listed: WorkspaceModels.Listed, id: string, api: Route["api"]): Route["models"][number] {
   const limit = SettingsFile.record(listed.entry.limit)
   const inputs = SettingsFile.record(listed.entry.modalities).input
+  const reasoning = SettingsFile.record(SettingsFile.record(listed.entry.capabilities).reasoning)
+  const efforts = reasoningEfforts(reasoning)
+  const compat = modelCompat(listed, api, reasoning, efforts)
   return {
     id,
     name: SettingsFile.text(listed.entry.name) ?? listed.id,
@@ -157,7 +172,67 @@ function model(listed: WorkspaceModels.Listed, id: string): Route["models"][numb
       Array.isArray(inputs) && inputs.some((kind) => typeof kind === "string" && kind.startsWith("image"))
         ? ["text", "image"]
         : ["text"],
+    ...(efforts === undefined ? {} : { reasoningEfforts: efforts }),
+    ...(compat === undefined ? {} : { compat }),
   }
+}
+
+// The non-off thinking levels `@deepseek-ai/dsh-llm-pi-ai` accepts; an unknown name or an off-only list makes it reject
+// the whole route, so only these are kept.
+const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const
+
+function reasoningEfforts(reasoning: Record<string, unknown>): Record<string, string | null> | undefined {
+  if (reasoning.supported !== true || !Array.isArray(reasoning.effort)) return undefined
+  const levels = [
+    ...new Set(
+      reasoning.effort.filter(
+        (level): level is (typeof EFFORT_LEVELS)[number] =>
+          typeof level === "string" && (EFFORT_LEVELS as readonly string[]).includes(level),
+      ),
+    ),
+  ]
+  if (levels.length === 0) return undefined
+  const efforts: Record<string, string | null> = reasoning.toggle === true ? { off: null } : {}
+  for (const level of levels) efforts[level] = level
+  return efforts
+}
+
+/**
+ * Per-model `compat` keys that `@deepseek-ai/dsh-llm-pi-ai` offers for the route's protocol; it rejects any key the
+ * protocol doesn't define. Anthropic's gateway returns empty thinking signatures, and effort-only models need adaptive
+ * thinking instead of a default `budget_tokens`.
+ */
+function modelCompat(
+  listed: WorkspaceModels.Listed,
+  api: Route["api"],
+  reasoning: Record<string, unknown>,
+  efforts: Record<string, string | null> | undefined,
+): ModelCompat | undefined {
+  const isReasoning = reasoning.supported === true
+  const isClaude = listed.id.toLowerCase().includes("claude")
+  if (api === "anthropic-messages") {
+    if (!isReasoning || isClaude) return undefined
+    return {
+      allowEmptySignature: true,
+      ...(efforts !== undefined &&
+      (reasoning.budget === undefined || reasoning.budget === null || reasoning.budget === false)
+        ? { forceAdaptiveThinking: true }
+        : {}),
+    }
+  }
+  if (api === "openai-completions") {
+    const chatApi = SettingsFile.record(SettingsFile.record(listed.entry.api)["chat-completions"])
+    const chatCompat = SettingsFile.record(chatApi.compatibility)
+    const requiresReasoningContent =
+      chatCompat.reasoning_field === "reasoning_content" || chatCompat.require_reasoning === true
+    const deepseek = isReasoning && listed.id.toLowerCase().includes("deepseek")
+    if (!requiresReasoningContent && !deepseek) return undefined
+    return {
+      ...(requiresReasoningContent ? { requiresReasoningContentOnAssistantMessages: true } : {}),
+      ...(deepseek ? { thinkingFormat: "deepseek" } : {}),
+    }
+  }
+  return undefined
 }
 
 function number(value: unknown) {

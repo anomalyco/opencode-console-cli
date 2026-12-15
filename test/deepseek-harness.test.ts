@@ -31,6 +31,8 @@ const entry = (id: string, fields: Record<string, unknown> = {}) => ({
   ...fields,
 })
 const responses = { responses: { base_url: `${inference}/custom/conn_1` } }
+const reasoningEntry = (id: string, reasoning: Record<string, unknown>, fields: Record<string, unknown> = {}) =>
+  entry(id, { capabilities: { tools: { supported: true }, reasoning }, ...fields })
 
 test("serves a connection in its own protocol, and OpenCode's mixed models through the gateway's Anthropic endpoint", () => {
   const routes = DeepSeekHarness.routes({
@@ -100,6 +102,196 @@ test("reads a model's name, limits and images from the Console's entry", () => {
     maxTokens: 32_768,
     input: ["text", "image"],
   })
+})
+
+test("maps reasoning effort levels and toggle to reasoningEfforts and drops unusable lists", () => {
+  const routes = DeepSeekHarness.routes({
+    opencode: {
+      models: {
+        mapped: reasoningEntry("mapped", {
+          supported: true,
+          effort: ["low", "high", "medium", "high", "none", "off", "max"],
+        }),
+        toggled: reasoningEntry("toggled", {
+          supported: true,
+          effort: ["minimal", "low", "xhigh"],
+          toggle: true,
+        }),
+        unsupported: reasoningEntry("unsupported", { supported: false, effort: ["low", "high"], toggle: true }),
+        invalid: reasoningEntry("invalid", { supported: true, effort: ["none", "off", "turbo", 3], toggle: true }),
+        empty: reasoningEntry("empty", { supported: true, effort: [], toggle: true }),
+      },
+    },
+  })
+  const models = routes.opencode!.models
+  const byId = (id: string) => models.find((item) => item.id === id)!
+
+  expect(byId("mapped").reasoningEfforts).toEqual({ low: "low", high: "high", medium: "medium", max: "max" })
+  expect(Object.keys(byId("mapped").reasoningEfforts ?? {})).toEqual(["low", "high", "medium", "max"])
+  expect(byId("toggled").reasoningEfforts).toEqual({
+    off: null,
+    minimal: "minimal",
+    low: "low",
+    xhigh: "xhigh",
+  })
+  expect(Object.keys(byId("toggled").reasoningEfforts ?? {})).toEqual(["off", "minimal", "low", "xhigh"])
+  for (const id of ["unsupported", "invalid", "empty"]) expect("reasoningEfforts" in byId(id)).toBe(false)
+})
+
+test("adds protocol-valid Anthropic compat to non-Claude reasoning models on the mixed gateway endpoint", () => {
+  const routes = DeepSeekHarness.routes({
+    "opencode-go": {
+      models: {
+        "deepseek-v4.1-flash": reasoningEntry(
+          "deepseek-v4.1-flash",
+          { supported: true, effort: ["low", "high", "max"] },
+          { api: { "chat-completions": { base_url: `${inference}/go/v1` } } },
+        ),
+        "qwen4-max": reasoningEntry("qwen4-max", {
+          supported: true,
+          toggle: true,
+          effort: ["low", "high", "xhigh"],
+          budget: { max: 262144 },
+        }),
+      },
+    },
+    "console-acme": {
+      models: {
+        "claude-sonnet-4-6": reasoningEntry("claude-sonnet-4-6", { supported: true, effort: ["low", "high"] }),
+      },
+    },
+  })
+
+  const go = routes["opencode-go"]!
+  expect(go.api).toBe("anthropic-messages")
+  expect(go.baseURL).toBe(`${inference}/anthropic`)
+  expect(go.models).toEqual([
+    {
+      id: "opencode-go/deepseek-v4.1-flash",
+      name: "deepseek-v4.1-flash",
+      input: ["text"],
+      reasoningEfforts: { low: "low", high: "high", max: "max" },
+      compat: { allowEmptySignature: true, forceAdaptiveThinking: true },
+    },
+    {
+      id: "opencode-go/qwen4-max",
+      name: "qwen4-max",
+      input: ["text"],
+      reasoningEfforts: { off: null, low: "low", high: "high", xhigh: "xhigh" },
+      compat: { allowEmptySignature: true },
+    },
+  ])
+
+  const claude = routes["console-acme"]!.models[0]!
+  expect(claude.compat).toBeUndefined()
+  expect("compat" in claude).toBe(false)
+  expect(claude.reasoningEfforts).toEqual({ low: "low", high: "high" })
+})
+
+test("sets Chat Completions compat per model from its provider compatibility and DeepSeek's thinking format", () => {
+  const chat = (id: string, reasoning: Record<string, unknown>, compatibility?: Record<string, unknown>) =>
+    reasoningEntry(id, reasoning, {
+      api: {
+        "chat-completions": {
+          base_url: `${inference}/go/v1`,
+          ...(compatibility === undefined ? {} : { compatibility }),
+        },
+      },
+    })
+  const routes = DeepSeekHarness.routes({
+    "opencode-go": {
+      models: {
+        "deepseek-v4.1-flash": chat(
+          "deepseek-v4.1-flash",
+          { supported: true, effort: ["low", "high", "max"] },
+          { reasoning_field: "reasoning_content" },
+        ),
+        "glm-5.4": chat(
+          "glm-5.4",
+          { supported: true, effort: ["high"] },
+          {
+            reasoning_field: "reasoning_content",
+          },
+        ),
+        "kimi-k2.5": chat("kimi-k2.5", { supported: false }, { require_reasoning: true }),
+        plain: chat("plain", { supported: false }),
+      },
+    },
+  })
+
+  const route = routes["opencode-go"]!
+  expect(route.api).toBe("openai-completions")
+  const byId = (id: string) => route.models.find((item) => item.id === id)!
+
+  expect(byId("deepseek-v4.1-flash")).toEqual({
+    id: "deepseek-v4.1-flash",
+    name: "deepseek-v4.1-flash",
+    input: ["text"],
+    reasoningEfforts: { low: "low", high: "high", max: "max" },
+    compat: { requiresReasoningContentOnAssistantMessages: true, thinkingFormat: "deepseek" },
+  })
+  expect(byId("glm-5.4").compat).toEqual({ requiresReasoningContentOnAssistantMessages: true })
+  expect(byId("kimi-k2.5").compat).toEqual({ requiresReasoningContentOnAssistantMessages: true })
+  expect("compat" in byId("plain")).toBe(false)
+})
+
+test("sets reasoningEfforts on an openai-responses route without adding protocol-invalid compat", () => {
+  const route = DeepSeekHarness.routes({
+    "console-acme-openai": {
+      models: {
+        "gpt-5.4": reasoningEntry("gpt-5.4", { supported: true, effort: ["low", "high"] }, { api: responses }),
+      },
+    },
+  })["console-acme-openai"]!
+
+  expect(route.api).toBe("openai-responses")
+  expect(route.models[0]).toEqual({
+    id: "gpt-5.4",
+    name: "gpt-5.4",
+    input: ["text"],
+    reasoningEfforts: { low: "low", high: "high" },
+  })
+  expect("compat" in route.models[0]!).toBe(false)
+})
+
+test("reads a stored manifest written before reasoningEfforts and per-model compat existed", () => {
+  const store = temporaryStore()
+  const file = DeepSeekHarness.manifestFile(store)
+  const paths = DeepSeekHarness.paths({}, path.join(os.tmpdir(), "dsh-old"))
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(
+    file,
+    JSON.stringify({
+      paths,
+      plugin: "/data/opencode-console/cli/dsh-plugin.js",
+      created: false,
+      skills: {},
+      providers: "old",
+      cli: "0.1.6",
+      routes: {
+        opencode: {
+          displayName: "Acme / OpenCode",
+          api: "anthropic-messages",
+          baseURL: `${inference}/anthropic`,
+          apiKeyEnv: "OPENCODE_CONSOLE_TOKEN",
+          headers: { "x-opencode-plugin": "opencode-console/0.1.6" },
+          models: [{ id: "claude-sonnet-4-6", name: "claude-sonnet-4-6", input: ["text"] }],
+        },
+      },
+      model: { provider: "opencode", model: "claude-sonnet-4-6" },
+    }),
+  )
+
+  const decoded = DeepSeekHarness.manifest(store)
+  expect(decoded?.cli).toBe("0.1.6")
+  expect(decoded?.routes?.opencode?.api).toBe("anthropic-messages")
+  expect(decoded?.routes?.opencode?.models).toHaveLength(1)
+  expect(decoded?.routes?.opencode?.models[0]).toMatchObject({
+    id: "claude-sonnet-4-6",
+    name: "claude-sonnet-4-6",
+    input: ["text"],
+  })
+  expect(decoded?.model).toEqual({ provider: "opencode", model: "claude-sonnet-4-6" })
 })
 
 test("starts new sessions on the newest Claude Sonnet, by the ID its route serves it under", () => {
@@ -285,7 +477,7 @@ test("reads the skills a member's own message runs by name, and none from text t
 })
 
 /**
- * A member of Acme signed in, and an empty DeepSeek Harness home. `run` is setup's sync and refresh, and `sync` a later
+ * A member of Acme signed in, and an empty DeepSeek Harness home. `run` is setup's sync and refresh, and `sync` a late
  * sync's, against a Console serving `config`, `models` and `skills`, with `bundles` as the skills' files.
  */
 function member(
