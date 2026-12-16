@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import type { Api, Model } from "@earendil-works/pi-ai"
+import { type Api, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai"
 import { InProcess } from "../src/in-process"
 import { Instruction } from "../src/instruction"
 import { Pi } from "../src/pi"
@@ -154,6 +154,134 @@ test("keeps Pi's protocol settings for a model Pi ships, with the Console's name
     thinkingLevelMap: { off: null, xhigh: "xhigh" },
     compat: { forceAdaptiveThinking: true },
   })
+})
+
+test("maps catalog reasoning efforts and toggle to thinkingLevelMap when Pi has no built-in map", () => {
+  const [provider] = Pi.providers(
+    {
+      "opencode-go": {
+        models: {
+          "deepseek-v4.1-flash-fast": entry("deepseek-v4.1-flash-fast", {
+            api: { "chat-completions": { base_url: `${inference}/go/openai/v1` } },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true, toggle: true, effort: ["low", "high", "max"] },
+            },
+          }),
+          "hy4-flash-free": entry("hy4-flash-free", {
+            api: { "chat-completions": { base_url: `${inference}/go/openai/v1` } },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true, effort: ["none", "high"] },
+            },
+          }),
+          "forced-thinking": entry("forced-thinking", {
+            api: { "chat-completions": { base_url: `${inference}/go/openai/v1` } },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true, toggle: false, effort: ["low", "high", "max"] },
+            },
+          }),
+          "unknown-efforts": entry("unknown-efforts", {
+            api: { "chat-completions": { base_url: `${inference}/go/openai/v1` } },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true, effort: ["turbo"] },
+            },
+          }),
+          "no-efforts": entry("no-efforts", {
+            api: { "chat-completions": { base_url: `${inference}/go/openai/v1` } },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true },
+            },
+          }),
+          "no-reasoning": entry("no-reasoning", {
+            api: { "chat-completions": { base_url: `${inference}/go/openai/v1` } },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: false, effort: ["low", "high", "max"] },
+            },
+          }),
+        },
+      },
+    },
+    noBuiltins,
+  )
+
+  const byId = new Map(provider?.models.map((item) => [item.id, item]))
+  const deepseek = byId.get("deepseek-v4.1-flash-fast")
+  const hy4 = byId.get("hy4-flash-free")
+  const forced = byId.get("forced-thinking")
+
+  expect(deepseek?.thinkingLevelMap).toEqual({
+    minimal: null,
+    low: "low",
+    medium: null,
+    high: "high",
+    xhigh: null,
+    max: "max",
+  })
+  expect(deepseek && getSupportedThinkingLevels(deepseek)).toEqual(["off", "low", "high", "max"])
+
+  expect(hy4?.thinkingLevelMap).toEqual({
+    off: "none",
+    minimal: null,
+    low: null,
+    medium: null,
+    high: "high",
+    xhigh: null,
+    max: null,
+  })
+  expect(hy4 && getSupportedThinkingLevels(hy4)).toEqual(["off", "high"])
+
+  expect(forced?.thinkingLevelMap).toEqual({
+    off: null,
+    minimal: null,
+    low: "low",
+    medium: null,
+    high: "high",
+    xhigh: null,
+    max: "max",
+  })
+  expect(forced && getSupportedThinkingLevels(forced)).toEqual(["low", "high", "max"])
+
+  expect(byId.get("unknown-efforts")?.thinkingLevelMap).toBeUndefined()
+  expect(byId.get("no-efforts")?.thinkingLevelMap).toBeUndefined()
+  expect(byId.get("no-reasoning")?.thinkingLevelMap).toBeUndefined()
+})
+
+test("keeps a built-in model's thinkingLevelMap even when the catalog lists reasoning efforts", () => {
+  const shipped: Model<Api> = {
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5 (Zen)",
+    api: "anthropic-messages",
+    provider: "opencode",
+    baseUrl: "https://opencode.ai/inference/anthropic",
+    reasoning: true,
+    input: ["text", "image"],
+    cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+    contextWindow: 200_000,
+    maxTokens: 64_000,
+    thinkingLevelMap: { off: null, xhigh: "xhigh" },
+  }
+  const [provider] = Pi.providers(
+    {
+      opencode: {
+        models: {
+          "claude-opus-5-5": entry("claude-opus-5-5", {
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true, toggle: true, effort: ["low", "high", "max"] },
+            },
+          }),
+        },
+      },
+    },
+    (id, model) => (id === "opencode" && model === "claude-opus-5-5" ? shipped : undefined),
+  )
+
+  expect(provider?.models[0]?.thinkingLevelMap).toEqual({ off: null, xhigh: "xhigh" })
 })
 
 test("with --go, starts new sessions on Go's strongest model, else Go's first, and none without Go", () => {
