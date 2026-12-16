@@ -592,3 +592,50 @@ test("joins the workspace's instructions into one section, and adds none without
     Instruction.prompt([]),
   ]).toEqual(["## Security\n\nNever log secrets.\n\n## Style\n\nUse tabs.", undefined])
 })
+
+test("resolves Console Anthropic BYOK connection URLs to /anthropic with provider-prefixed model ID", () => {
+  const providers = Pi.providers(
+    {
+      opencode: {
+        name: "OpenCode",
+        models: {
+          "claude-sonnet-5-5": entry("claude-sonnet-5-5", {
+            api: { messages: { base_url: `${inference}/anthropic/v1` } },
+          }),
+        },
+      },
+      "console-anthropic": {
+        name: "Anthropic BYOK",
+        models: {
+          "claude-sonnet-5-5": entry("claude-sonnet-5-5", {
+            api: { messages: { base_url: `${inference}/custom/conn_abc123` } },
+          }),
+        },
+      },
+      "console-openai": {
+        name: "OpenAI BYOK",
+        models: {
+          "gpt-5.4": entry("gpt-5.4", {
+            api: { responses: { base_url: `${inference}/custom/conn_openai` } },
+          }),
+        },
+      },
+    },
+    noBuiltins,
+  )
+
+  const native = Pi.resolveAnthropicRequestModel(providers[0]!.models[0]!)
+  const byokAnthropic = Pi.resolveAnthropicRequestModel(providers[1]!.models[0]!)
+  const byokOpenAI = Pi.resolveAnthropicRequestModel(providers[2]!.models[0]!)
+
+  expect(native).toMatchObject({ baseUrl: `${inference}/anthropic`, id: "claude-sonnet-5-5" })
+  expect(byokAnthropic).toMatchObject({
+    baseUrl: `${inference}/anthropic`,
+    id: "console-anthropic/claude-sonnet-5-5",
+  })
+  expect(Pi.resolveAnthropicRequestModel(byokAnthropic)).toMatchObject({
+    baseUrl: `${inference}/anthropic`,
+    id: "console-anthropic/claude-sonnet-5-5",
+  })
+  expect(byokOpenAI).toMatchObject({ baseUrl: `${inference}/custom/conn_openai`, id: "gpt-5.4" })
+})

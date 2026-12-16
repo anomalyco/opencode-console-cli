@@ -131,6 +131,22 @@ function model(listed: WorkspaceModels.Listed, builtin: Builtin): Model<Api> | u
   }
 }
 
+/**
+ * Resolves a Console Anthropic BYOK connection URL (`.../inference/custom/<connection_id>`) to the unified gateway
+ * Anthropic endpoint (`.../inference/anthropic`) with the provider-qualified model ID (`<provider>/<model>`). Pi's
+ * Anthropic client always appends `/v1/messages`, which returns 404 on `/custom/<id>` connection URLs (which expect
+ * `/messages`), whereas `/anthropic/v1/messages` routes to the BYOK connection cleanly. Native Anthropic and
+ * non-Anthropic providers are returned unchanged.
+ */
+export function resolveAnthropicRequestModel<A extends Api>(model: Model<A>): Model<A> {
+  if (model.api !== "anthropic-messages") return model
+  const match = model.baseUrl.match(/^(https?:\/\/.+?)\/custom\/[^/]+\/?$/)
+  if (!match) return model
+  const root = match[1]!
+  const id = model.id.startsWith(`${model.provider}/`) ? model.id : `${model.provider}/${model.id}`
+  return { ...model, baseUrl: `${root}/anthropic`, id }
+}
+
 // What Pi sets for OpenCode's own Chat Completions models, which reach the same gateway.
 const gatewayChat = {
   supportsStore: false,

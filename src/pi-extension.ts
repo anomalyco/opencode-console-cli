@@ -484,7 +484,8 @@ async function resolveToken(state: InProcess.Session) {
 }
 
 // The gateway keeps a conversation on one upstream for prompt caching by `x-opencode-session`, as Pi's own OpenCode
-// providers send it.
+// providers send it, and resolves Console Anthropic BYOK connection URLs to the gateway's `/anthropic` endpoint so
+// Pi's Anthropic client doesn't 404 on `/custom/<id>/v1/messages`.
 function withSession(streams: ProviderStreams): ProviderStreams {
   const session = <O extends { sessionId?: string | undefined; headers?: ProviderHeaders | undefined }>(
     options: O | undefined,
@@ -494,8 +495,10 @@ function withSession(streams: ProviderStreams): ProviderStreams {
       : options
   return {
     ...streams,
-    stream: (model, context, options) => streams.stream(model, context, session(options)),
-    streamSimple: (model, context, options) => streams.streamSimple(model, context, session(options)),
+    stream: (model, context, options) =>
+      streams.stream(Pi.resolveAnthropicRequestModel(model), context, session(options)),
+    streamSimple: (model, context, options) =>
+      streams.streamSimple(Pi.resolveAnthropicRequestModel(model), context, session(options)),
   }
 }
 
