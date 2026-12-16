@@ -5,7 +5,7 @@ import { rmSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import type { Api, Model } from "@earendil-works/pi-ai"
+import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai"
 import { Effect, Option, Schema } from "effect"
 import { version } from "../package.json" with { type: "json" }
 import { ConsoleClient } from "./console-client"
@@ -98,7 +98,9 @@ function model(listed: WorkspaceModels.Listed, builtin: Builtin): Model<Api> | u
   const input = SettingsFile.record(text.input)
   const cache = SettingsFile.record(input.cache)
   const inputs = SettingsFile.record(entry.modalities).input
-  const reasoning = SettingsFile.record(SettingsFile.record(entry.capabilities).reasoning).supported
+  const reasoning = SettingsFile.record(SettingsFile.record(entry.capabilities).reasoning)
+  const supported = reasoning.supported
+  const levels = base?.thinkingLevelMap === undefined ? thinkingLevelMap(reasoning) : undefined
   return {
     ...(api === "openai-completions" ? { compat: gatewayChat } : {}),
     ...base,
@@ -108,7 +110,8 @@ function model(listed: WorkspaceModels.Listed, builtin: Builtin): Model<Api> | u
     provider: listed.provider,
     // Pi's Anthropic client adds `/v1/messages` itself.
     baseUrl: api === "anthropic-messages" ? served.baseURL.replace(/\/v1\/?$/, "") : served.baseURL,
-    reasoning: typeof reasoning === "boolean" ? reasoning : (base?.reasoning ?? false),
+    reasoning: typeof supported === "boolean" ? supported : (base?.reasoning ?? false),
+    ...(levels === undefined ? {} : { thinkingLevelMap: levels }),
     input: Array.isArray(inputs)
       ? inputs.some((kind) => typeof kind === "string" && kind.startsWith("image"))
         ? ["text", "image"]
@@ -138,6 +141,25 @@ const gatewayChat = {
   supportsStrictMode: true,
   maxTokensField: "max_tokens",
 } as const
+
+const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const
+
+// Derives Pi's `thinkingLevelMap` from a models.dev reasoning entry when Pi has no built-in map for the model.
+// In Pi, omitted `off`–`high` levels use provider defaults, `xhigh`/`max` are opt-in, and `null` hides a level.
+function thinkingLevelMap(reasoning: Record<string, unknown>): ThinkingLevelMap | undefined {
+  if (reasoning.supported !== true || !Array.isArray(reasoning.effort)) return undefined
+  const offered = new Set(reasoning.effort.filter((level): level is string => typeof level === "string"))
+  if (!EFFORT_LEVELS.some((level) => offered.has(level))) return undefined
+  return {
+    ...(offered.has("none") ? { off: "none" } : reasoning.toggle === false ? { off: null } : {}),
+    minimal: offered.has("minimal") ? "minimal" : null,
+    low: offered.has("low") ? "low" : null,
+    medium: offered.has("medium") ? "medium" : null,
+    high: offered.has("high") ? "high" : null,
+    xhigh: offered.has("xhigh") ? "xhigh" : null,
+    max: offered.has("max") ? "max" : null,
+  }
+}
 
 // A cache write priced per retention (`{ "5m": 3.75, "1h": 6 }`) takes the first, as Console's own catalog does.
 function first(value: unknown) {
