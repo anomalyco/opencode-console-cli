@@ -11,6 +11,7 @@ import {
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { HttpClientError, HttpClientRequest } from "effect/http"
 import { Artifact } from "../src/artifact"
 import { save, serveConsole, signIn } from "./support/console"
 
@@ -138,6 +139,39 @@ test("says a re-share updated the artifact, and when a session watches its comme
 
   expect(again.stdout).toBe(
     "Updated demo (revision 2): https://console.test/wrk_test/artifacts/demo\nPrivate: your workspace\nA session is watching its comments\n",
+  )
+})
+
+test("reports a dropped blob upload's cause and retry guidance without credentials or file contents", async () => {
+  const console = serve({ artifacts: { dropUpload: true } })
+  const dir = folder({ "index.html": "<p>private file bytes</p>" })
+
+  const shared = await cli(console.url, ["artifact", "share", dir])
+
+  expect(shared.code).toBe(1)
+  expect(shared.stderr).toMatch(
+    /^Transport error \(PUT .*\/api\/artifacts\/blobs\/[0-9a-f]{64}\): ECONN(?:RESET|REFUSED)\b.* OpenCode Console didn't answer \(no HTTP status\)/,
+  )
+  expect(shared.stderr).toContain("Files already uploaded are kept, so share again to resume.")
+  expect(shared.stderr).not.toContain("key-1")
+  expect(shared.stderr).not.toContain("Bearer")
+  expect(shared.stderr).not.toContain("private file bytes")
+  expect(console.state.published).toEqual([])
+})
+
+test("names a nested fetch cause for a transport failure, without credentials or URL query values", () => {
+  const request = HttpClientRequest.put(
+    "https://ada:secret@console.test/console/api/artifacts/blobs/abc?token=query-secret",
+  )
+  const cause = new TypeError("fetch failed", {
+    cause: Object.assign(new Error("read ECONNRESET from https://ada:secret@host/p?token=abc with Bearer oc_secret"), {
+      code: "ECONNRESET",
+    }),
+  })
+  const error = new HttpClientError.TransportError({ request, cause })
+
+  expect(Artifact.transportFailure(error, true)).toBe(
+    "Transport error (PUT https://console.test/console/api/artifacts/blobs/abc): read ECONNRESET from https://host/p with Bearer REDACTED. OpenCode Console didn't answer (no HTTP status); check your network or proxy and try again. Files already uploaded are kept, so share again to resume.",
   )
 })
 
