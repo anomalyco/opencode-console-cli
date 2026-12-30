@@ -3,12 +3,17 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync }
 import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
+import { DeepSeekHarness } from "../src/deepseek-harness"
 import {
   type Agents,
+  type Context,
+  type Credentials,
   type FileSystem,
   handlers,
+  install,
   type LiveAgent,
   type Notice,
+  type ToolDefinition,
   type ToolExecution,
   type ToolOutcome,
   type WorkingDirectory,
@@ -55,13 +60,52 @@ const fs: FileSystem = {
   processPath: (target) => String(target),
 }
 
+/** The Cordis registrations that survive until their disposer runs. */
+function context(get: Context["get"]) {
+  const events = new Map<string, unknown>()
+  const tools = new Map<string, ToolDefinition>()
+  const registrations: unknown[][] = []
+  let stop: (() => void) | undefined
+  const dispose = () => {
+    stop?.()
+    stop = undefined
+  }
+  const ctx: Context = {
+    get,
+    on: (name: string, _listener: unknown, options?: { readonly prepend?: boolean }) => {
+      events.set(name, options)
+      return () => events.delete(name)
+    },
+    tools: {
+      guard: () => () => {},
+      register: (tool, ...options: unknown[]) => {
+        registrations.push([tool.name, ...options])
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    provide: () => () => {},
+    effect: (start) => {
+      stop = start()
+      cleanup.push(dispose)
+      return dispose
+    },
+  }
+  return { ctx, events, tools, registrations, dispose }
+}
+
 /**
  * The plugin for a member of Acme whose synced workspace config is `config`, against a Console that serves `config` and
  * `instructions`; `sync` fetches them again.
  */
 function harness(
   config: Record<string, unknown>,
-  options: { readonly cwd?: string; readonly instructions?: readonly unknown[] } = {},
+  options: {
+    readonly cwd?: string
+    readonly instructions?: readonly unknown[]
+    readonly credentials?: Partial<Credentials>
+    readonly rootCredentials?: Partial<Credentials>
+  } = {},
 ) {
   const console = fakeConsole({
     config: () => Response.json(config),
@@ -81,13 +125,20 @@ function harness(
   function get(name: "workingDirectory"): WorkingDirectory | undefined
   function get(name: "systemPrompt"): undefined
   function get(name: "agents"): undefined
+  function get(name: "credentials"): Partial<Credentials> | undefined
   function get(name: string) {
+    if (name === "credentials") return options.credentials
     if (cwd === undefined) return undefined
     return name === "fs" ? fs : name === "workingDirectory" ? working : undefined
   }
   const session = InProcess.session({ store, fetch: console.fetch })
-  const plugin = handlers({ get }, session)
+  const cordis = context(get)
+  if (options.rootCredentials)
+    Object.assign(cordis.ctx, { [Symbol.for("cordis.root")]: { get: () => options.rootCredentials } })
+  const plugin = handlers(cordis.ctx, session)
   return {
+    ...cordis,
+    session,
     console,
     store,
     plugin,
@@ -123,6 +174,17 @@ function harness(
 }
 
 const deny = (resource: string) => ({ action: "tool.use", resource, effect: "deny" })
+
+test("prepends the three policy listeners with Cordis event options", () => {
+  const dsh = harness({})
+  install(dsh.ctx, dsh.session)
+
+  expect(["tools/pre-execute", "llm/stream", "agent/pre-step"].map((name) => dsh.events.get(name))).toEqual([
+    { prepend: true },
+    { prepend: true },
+    { prepend: true },
+  ])
+})
 
 test("refuses a tool call the workspace's policy denies, and lets the rest through", async () => {
   const dsh = harness({ policies: [deny("shell:rm *")] })
@@ -164,7 +226,7 @@ test("fails a step that runs a skill the policy denies, and starts one that runs
   expect(await dsh.step("deploy staging")).toEqual({ kind: "enter" })
 })
 
-test("answers the workspace's model routes with the member's current token, and nothing else", async () => {
+test("answers only the Console token without a parent credential provider", async () => {
   const dsh = harness({})
   const credentials = dsh.plugin.credentials
 
@@ -172,6 +234,87 @@ test("answers the workspace's model routes with the member's current token, and 
     (await credentials.resolve("OPENCODE_CONSOLE_TOKEN"))?.value,
     await credentials.resolve("OPENAI_API_KEY"),
   ]).toEqual([dsh.console.state.access, undefined])
+  expect(await credentials.describe("OPENAI_API_KEY")).toEqual({ configured: false, writable: false })
+  expect(await credentials.readRecord("pi/openai")).toBeUndefined()
+  expect(await credentials.describeRecord("pi/openai")).toEqual({ configured: false, writable: false })
+  expect(await credentials.listRecords()).toEqual([])
+  await expect(credentials.set("OPENAI_API_KEY", "value")).rejects.toThrow("read-only")
+  await expect(credentials.unset("OPENAI_API_KEY")).rejects.toThrow("read-only")
+  await expect(credentials.modifyRecord("pi/openai", async () => undefined)).rejects.toThrow("read-only")
+  await credentials.deleteRecord("pi/openai")
+})
+
+test("delegates other credential references and records to the original service with its receiver", async () => {
+  const writes: unknown[] = []
+  const record = { kind: "grant", payload: "original" }
+  const parent = {
+    resolve: async (ref: string) => ({ value: ref, source: "env" }),
+    async describe(ref: string) {
+      return { configured: !!(await this.resolve(ref)), writable: true, masked: "abc…" }
+    },
+    set: async (ref: string, value: string) => void writes.push([ref, value]),
+    unset: async (ref: string) => void writes.push([ref]),
+    readRecord: async (key: string) => (key === "pi/openai" ? record : undefined),
+    describeRecord: async (key: string) => ({ configured: key === "pi/openai", writable: true, kind: "grant" }),
+    listRecords: async () => [{ key: "pi/openai", kind: "grant" }],
+    async modifyRecord(key, mutate) {
+      return mutate(await this.readRecord(key))
+    },
+    deleteRecord: async (key: string) => void writes.push(["delete", key]),
+  } satisfies Credentials
+  const { credentials } = harness({}, { credentials: parent }).plugin
+
+  expect(await credentials.resolve("OPENAI_API_KEY")).toEqual({ value: "OPENAI_API_KEY", source: "env" })
+  expect(await credentials.describe("OPENAI_API_KEY")).toEqual({ configured: true, writable: true, masked: "abc…" })
+  await credentials.set("OPENAI_API_KEY", "new")
+  await credentials.unset("OPENAI_API_KEY")
+  expect(await credentials.readRecord("pi/openai")).toBe(record)
+  expect(await credentials.describeRecord("pi/openai")).toEqual({ configured: true, writable: true, kind: "grant" })
+  expect(await credentials.listRecords()).toEqual([{ key: "pi/openai", kind: "grant" }])
+  expect(await credentials.modifyRecord("pi/openai", async (current) => ({ current }))).toEqual({ current: record })
+  await credentials.deleteRecord("pi/openai")
+  expect(writes).toEqual([["OPENAI_API_KEY", "new"], ["OPENAI_API_KEY"], ["delete", "pi/openai"]])
+})
+
+test("uses Cordis's root service when isolated and never delegates the managed token", async () => {
+  const token = DeepSeekHarness.TOKEN
+  const delegated: string[] = []
+  const note = (ref: string) => void delegated.push(ref)
+  const dsh = harness(
+    {},
+    {
+      rootCredentials: {
+        resolve: async (ref) => {
+          note(ref)
+          return { value: "parent", source: "env" }
+        },
+        describe: async (ref) => ({ configured: true, writable: true, source: ref }),
+        set: async (ref) => note(ref),
+        unset: async (ref) => note(ref),
+        readRecord: async (key) => note(key),
+        describeRecord: async () => ({ configured: true, writable: true }),
+        listRecords: async () => [{ key: token }, { key: "pi/openai" }],
+        modifyRecord: async (key) => note(key),
+        deleteRecord: async (key) => note(key),
+      },
+    },
+  )
+  const { credentials } = dsh.plugin
+
+  expect(await credentials.resolve("OPENAI_API_KEY")).toEqual({ value: "parent", source: "env" })
+  expect(await credentials.resolve(token)).toEqual({ value: dsh.console.state.access, source: "OpenCode Console" })
+  expect(await credentials.describe(token)).toEqual({ configured: true, writable: false })
+  expect(await credentials.readRecord(token)).toBeUndefined()
+  expect(await credentials.describeRecord(token)).toEqual({ configured: false, writable: false })
+  expect(await credentials.listRecords()).toEqual([{ key: "pi/openai" }])
+  await expect(credentials.set(token, "new")).rejects.toThrow("read-only")
+  await expect(credentials.unset(token)).rejects.toThrow("read-only")
+  await expect(credentials.modifyRecord(token, async () => undefined)).rejects.toThrow("read-only")
+  await expect(credentials.deleteRecord(token)).rejects.toThrow("read-only")
+  const signedOut = handlers(dsh.ctx, InProcess.session({ store: temporaryStore() })).credentials
+  expect(await signedOut.resolve(token)).toBeUndefined()
+  expect(await signedOut.describe(token)).toEqual({ configured: false, writable: false })
+  expect(delegated).toEqual(["OPENAI_API_KEY"])
 })
 
 test("gives a workspace MCP server row its URL and headers from memory", () => {
@@ -198,7 +341,7 @@ test("decides files in a project under a symlink by the real paths DeepSeek Harn
   const link = `${real}-link`
   folders.push(real, link)
   mkdirSync(path.join(real, "src"))
-  symlinkSync(real, link)
+  symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir")
   const dsh = harness({ policies: [deny("read:.env"), deny("external_directory:*")] }, { cwd: link })
 
   expect([await dsh.call("read", { file_path: ".env" }), await dsh.call("read", { file_path: "src/a.ts" })]).toEqual([
@@ -239,6 +382,7 @@ async function watching(
     readonly watches?: boolean
     readonly config?: Record<string, unknown>
     readonly listed?: ReadonlyArray<Record<string, unknown>>
+    readonly fetch?: typeof fetch
     /** Answers each new watch, as `serveConsole`'s `create` does. */
     readonly create?: () => Response
   } = {},
@@ -264,14 +408,18 @@ async function watching(
   configure(options.watches !== false)
   const live = new Map<string, LiveAgent>()
   const agents: Agents = { get: (id) => live.get(id) }
-  function get(name: "fs" | "workingDirectory" | "systemPrompt"): undefined
+  function get(name: "fs" | "workingDirectory" | "systemPrompt" | "credentials"): undefined
   function get(name: "agents"): Agents
   function get(name: string) {
     return name === "agents" ? agents : undefined
   }
-  const plugin = handlers({ get }, InProcess.session({ store }))
+  const cordis = context(get)
+  const session = InProcess.session({ store, ...(options.fetch ? { fetch: options.fetch } : {}) })
+  const plugin = handlers(cordis.ctx, session)
   cleanup.push(() => plugin.watches.stop())
   return {
+    ...cordis,
+    session,
     console,
     store,
     plugin,
@@ -288,7 +436,7 @@ async function watching(
       const injected = inbox<Notice>()
       const agent: LiveAgent = {
         id,
-        ...(parent === undefined ? {} : { session: { header: { parentSession: parent } } }),
+        ...(parent === undefined ? {} : { session: { header: { origin: "subagent", parentSession: parent } } }),
         steer: steered.push,
         inject: injected.push,
       }
@@ -337,22 +485,88 @@ const shell = (stdout: string, stderr: string): ToolOutcome => ({
 
 /** Runs the plugin's watch tool `name` for the session `sessionID` as DeepSeek Harness does, answering what the model reads. */
 async function tool(dsh: Awaited<ReturnType<typeof watching>>, name: string, input: unknown, sessionID: string) {
-  const found = dsh.plugin.watches.tools.find((item) => item.name === name)
+  await dsh.sync()
+  const found = dsh.tools.get(name)
   if (found === undefined) throw new Error(`No tool ${name}`)
   const value = await found.execute(input, execution(name, input, sessionID))
   return found.output.render(input, value)
 }
 
-test("offers no watch tools while the workspace has no event watches", async () => {
+test("registers the watch tools once per enabled interval without a when option", async () => {
   const dsh = await watching({ watches: false })
+  const names = ["console_watch_watch", "console_watch_unwatch", "console_watch_watches", "console_watch_events"]
+  await dsh.sync()
+  expect(dsh.registrations).toEqual([])
 
-  expect(dsh.plugin.watches.offered()).toBe(false)
+  dsh.configure(true)
+  await Promise.all([dsh.sync(), dsh.sync()])
+  expect([...dsh.tools.keys()]).toEqual(names)
+  expect(dsh.registrations).toEqual(names.map((name) => [name]))
+
+  dsh.configure(false)
+  await dsh.sync()
+  expect(dsh.tools.size).toBe(0)
+
+  dsh.configure(true)
+  await dsh.sync()
+  expect([...dsh.tools.keys()]).toEqual(names)
+  expect(dsh.registrations).toHaveLength(2 * names.length)
 })
 
-test("offers the watch tools while the workspace has event watches", async () => {
+test("tearing down the plugin removes the watch tools and closes the connection", async () => {
   const dsh = await watching()
+  install(dsh.ctx, dsh.session)
+  await dsh.sockets.at(0)
+  expect(dsh.tools.size).toBe(4)
 
-  expect(dsh.plugin.watches.offered()).toBe(true)
+  dsh.dispose()
+
+  expect(dsh.tools.size).toBe(0)
+  expect(await dsh.closed.at(0)).toBe(0)
+})
+
+test("teardown during the first config read prevents a late tick from registering watch tools", async () => {
+  const dsh = await watching()
+  install(dsh.ctx, dsh.session)
+  dsh.dispose()
+  await Bun.sleep(0)
+
+  expect(dsh.registrations).toEqual([])
+  expect(dsh.console.upgrades.count).toBe(0)
+})
+
+test("a concurrent watch sync cannot reopen the connection after teardown", async () => {
+  const dsh = await watching()
+  const pending = dsh.sync()
+  await dsh.plugin.watches.stop()
+  await pending
+  await dsh.sync()
+
+  expect(dsh.tools.size).toBe(0)
+  expect(dsh.registrations).toHaveLength(4)
+})
+
+test("a failed connection from an earlier sync leaves the new watch tools and connection intact", async () => {
+  const dsh = await watching()
+  const first = Promise.withResolvers<never>()
+  let attempts = 0
+  const { watches } = handlers(dsh.ctx, {
+    store: dsh.store,
+    run: (effect, signal) => (++attempts === 1 ? first.promise : dsh.session.run(effect, signal)),
+  })
+  cleanup.push(watches.stop)
+  const enabled = WorkspaceSnapshot.read(dsh.store)
+  const pending = watches.sync(enabled)
+  await watches.sync(undefined)
+  await watches.sync(enabled)
+  await dsh.sockets.at(0)
+
+  first.reject(new Error("first connection failed"))
+  await expect(pending).rejects.toThrow("first connection failed")
+
+  expect(dsh.tools.size).toBe(4)
+  await watches.sync(enabled)
+  expect(attempts).toBe(2)
 })
 
 test("closes the event connection once the workspace stops offering event watches", async () => {
@@ -528,7 +742,7 @@ test("watches what a subagent's subagent started for the root conversation the u
   dsh.plugin.watches.result(
     {
       ...execution("bash", { command: "gh pr create --fill" }, "ses_worker"),
-      agent: { id: "ses_worker", session: { header: { parentSession: "ses_lead" } } },
+      agent: { id: "ses_worker", session: { header: { origin: "subagent", parentSession: "ses_lead" } } },
     },
     shell("https://github.com/acme/app/pull/7\n", ""),
   )
@@ -577,17 +791,78 @@ test("watches nothing a GitHub-named tool on a server outside the gateway wrote"
 test("the watch tool watches for the root conversation when a subagent calls it", async () => {
   const dsh = await watching()
   dsh.resident("ses_root")
-  const found = dsh.plugin.watches.tools.find((item) => item.name === "console_watch_watch")
+  await dsh.sync()
+  const found = dsh.tools.get("console_watch_watch")
 
   await found?.execute(
     { target: "acme/app#7" },
     {
       ...execution("console_watch_watch", { target: "acme/app#7" }, "ses_sub"),
-      agent: { id: "ses_sub", session: { header: { parentSession: "ses_root" } } },
+      agent: { id: "ses_sub", session: { header: { origin: "subagent", parentSession: "ses_root" } } },
     },
   )
 
   expect(dsh.console.state.created).toEqual([{ sessionID: "ses_root", target: "acme/app#7" }])
+})
+
+test("forked sessions keep their own watches even with a live parent", async () => {
+  const dsh = await watching()
+  dsh.resident("ses_root")
+  await dsh.sync()
+  for (const origin of ["side", "rewind", undefined]) {
+    const id = `ses_${origin ?? "fork"}`
+    dsh.plugin.watches.result(
+      {
+        ...execution("bash", { command: "gh pr create --fill" }, id),
+        agent: { id, session: { header: { origin, parentSession: "ses_root" } } },
+      },
+      shell("https://github.com/acme/app/pull/7\n", ""),
+    )
+  }
+  await until(() => dsh.console.state.created.length === 3)
+
+  expect(dsh.console.state.created.map((watch) => watch.sessionID).sort()).toEqual([
+    "ses_fork",
+    "ses_rewind",
+    "ses_side",
+  ])
+})
+
+test("cancelling a running watch tool aborts its HTTP request with the caller's reason", async () => {
+  const started = Promise.withResolvers<AbortSignal | null | undefined>()
+  const response = Promise.withResolvers<Response>()
+  const dsh = await watching({
+    fetch: Object.assign(
+      (_input: string | URL | Request, init?: RequestInit) => {
+        started.resolve(init?.signal)
+        return response.promise
+      },
+      { preconnect: () => {} },
+    ),
+  })
+  await dsh.sync()
+  const controller = new AbortController()
+  const name = "console_watch_watches"
+  const pending = dsh.tools.get(name)!.execute({}, { ...execution(name, {}, "ses_a"), signal: controller.signal })
+  const signal = await started.promise
+  controller.abort(new Error("cancelled by caller"))
+  response.resolve(Response.json({ watches: [] }))
+
+  await expect(pending).rejects.toThrow("cancelled by caller")
+  expect(signal?.aborted).toBe(true)
+})
+
+test("a watch tool cancelled before execution never creates a watch", async () => {
+  const dsh = await watching()
+  await dsh.sync()
+  const name = "console_watch_watch"
+  const input = { target: "acme/app#7" }
+  const signal = AbortSignal.abort(new Error("already cancelled"))
+
+  await expect(dsh.tools.get(name)!.execute(input, { ...execution(name, input, "ses_a"), signal })).rejects.toThrow(
+    "already cancelled",
+  )
+  expect(dsh.console.state.created).toEqual([])
 })
 
 test("the watch tool watches its target for the session whose agent called it", async () => {

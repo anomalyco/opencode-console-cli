@@ -104,6 +104,15 @@ test("reads a model's name, limits and images from the Console's entry", () => {
   })
 })
 
+test("omits fractional context and output limits from model routes", () => {
+  const [model] = DeepSeekHarness.routes({
+    opencode: { models: { small: entry("small", { limit: { context: 8192.5, output: 0.5 } }) } },
+  }).opencode!.models
+
+  expect(model).not.toHaveProperty("contextWindow")
+  expect(model).not.toHaveProperty("maxTokens")
+})
+
 test("maps reasoning effort levels and toggle to reasoningEfforts and drops unusable lists", () => {
   const routes = DeepSeekHarness.routes({
     opencode: {
@@ -333,7 +342,7 @@ test("with --go, starts new sessions on Go's strongest model, else Go's first, a
 const where = (fields: Partial<DeepSeekHarness.Where> = {}): DeepSeekHarness.Where => ({
   directory: "/work/app",
   cwd: "/work/app/src",
-  resolve: async (input) => path.resolve("/work/app/src", input),
+  resolve: async (input) => path.posix.resolve("/work/app/src", input),
   ...fields,
 })
 
@@ -530,16 +539,14 @@ function rows(patch: string) {
 }
 
 test("finds DeepSeek Harness's home in DSH_HOME, else ~/.dsh", () => {
+  const named = path.resolve("/home/ada/agents/dsh")
+  const fallback = path.resolve("/home/ada/.dsh")
   expect([
     DeepSeekHarness.paths({ DSH_HOME: "~/agents/dsh" }, "/home/ada"),
     DeepSeekHarness.paths({}, "/home/ada"),
   ]).toEqual([
-    {
-      home: "/home/ada/agents/dsh",
-      patch: "/home/ada/agents/dsh/cordis.patch.yml",
-      skills: "/home/ada/agents/dsh/skills",
-    },
-    { home: "/home/ada/.dsh", patch: "/home/ada/.dsh/cordis.patch.yml", skills: "/home/ada/.dsh/skills" },
+    { home: named, patch: path.join(named, "cordis.patch.yml"), skills: path.join(named, "skills") },
+    { home: fallback, patch: path.join(fallback, "cordis.patch.yml"), skills: path.join(fallback, "skills") },
   ])
 })
 
@@ -724,7 +731,7 @@ test("leaves model routes alone when the workspace serves the member no models",
 })
 
 test("expands DSH_HOME's ~\\ on Windows", () => {
-  expect(DeepSeekHarness.paths({ DSH_HOME: "~\\dsh" }, "/home/ada", "win32").home).toBe("/home/ada/dsh")
+  expect(DeepSeekHarness.paths({ DSH_HOME: "~\\dsh" }, "/home/ada", "win32").home).toBe(path.resolve("/home/ada/dsh"))
 })
 
 const frontmatter = (file: string) => parse(readFileSync(file, "utf8").match(/^---\n([\s\S]*?)\n---\n/)![1]!)
@@ -814,6 +821,8 @@ test("checks every way DeepSeek Harness starts an agent as a subagent, where it 
     [
       { name: "subagent", input: { prompt: "x", agent_preset: "Explore", cwd: "/elsewhere" } },
       { name: "subagent_fork", input: { prompt: "x" } },
+      { name: "ask_codex", input: { prompt: "x", cwd: "/elsewhere" } },
+      { name: "ask_deepseek", input: { prompt: "x", agent_preset: "Explore" } },
       { name: "spawn_teammate", input: { name: "reviewer" } },
       { name: "ralph", input: { objective: "x" } },
     ].map((call) => DeepSeekHarness.checks(call, where())),
@@ -822,6 +831,8 @@ test("checks every way DeepSeek Harness starts an agent as a subagent, where it 
   expect(started.map((items) => items.map((item) => [item.action, item.resources, item.directories]))).toEqual([
     [["subagent", ["explore"], ["/elsewhere"]]],
     [["subagent", ["general"], undefined]],
+    [["subagent", ["general"], ["/elsewhere"]]],
+    [["subagent", ["explore"], undefined]],
     [["subagent", ["reviewer"], undefined]],
     [["subagent", ["general"], undefined]],
   ])

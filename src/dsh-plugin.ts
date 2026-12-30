@@ -23,24 +23,47 @@ import { ConsoleStore } from "./store"
 import { ConsoleWatches } from "./watches"
 import { WorkspaceSync } from "./workspace-sync"
 
+// Cordis exposes the application context as ctx[Context.root], even in an isolated service realm.
+const CORDIS_ROOT = Symbol.for("cordis.root")
+
 /** The parts of DeepSeek Harness's plugin context the plugin uses (`@deepseek-ai/cordis` and the harness's services). */
 export interface Context {
+  readonly [CORDIS_ROOT]?: Pick<Context, "get">
   readonly tools: {
     guard(guard: (execution: ToolExecution) => string | undefined): () => void
-    register(definition: ToolDefinition, options?: { readonly when?: () => boolean }): () => void
+    register(definition: ToolDefinition): () => void
   }
-  on(name: "tools/pre-execute", listener: PreExecute, prepend?: boolean): () => boolean
+  on(name: "tools/pre-execute", listener: PreExecute, options?: { readonly prepend?: boolean }): () => boolean
   on(name: "tools/result", listener: ToolResult): () => boolean
-  on(name: "llm/stream", listener: Stream, prepend?: boolean): () => boolean
+  on(name: "llm/stream", listener: Stream, options?: { readonly prepend?: boolean }): () => boolean
   on(name: "llm-pi-ai/request-headers", listener: RequestHeaders): () => boolean
-  on(name: "agent/pre-step", listener: PreStep, prepend?: boolean): () => boolean
+  on(name: "agent/pre-step", listener: PreStep, options?: { readonly prepend?: boolean }): () => boolean
   on(name: "agent/created", listener: (payload: { readonly agent: LiveAgent }) => undefined): () => boolean
   provide(name: string, value: unknown): () => void
+  get(name: "credentials"): Partial<Credentials> | undefined
   get(name: "fs"): FileSystem | undefined
   get(name: "workingDirectory"): WorkingDirectory | undefined
   get(name: "systemPrompt"): SystemPrompt | undefined
   get(name: "agents"): Agents | undefined
   effect(execute: () => () => void, label?: string): () => void
+}
+
+interface CredentialInfo {
+  readonly configured: boolean
+  readonly writable: boolean
+}
+
+/** The harness owns the format of stored records and serializes their updates. */
+export interface Credentials {
+  resolve(ref: string): Promise<{ readonly value: string; readonly source: string } | undefined>
+  describe(ref: string): Promise<CredentialInfo & { readonly source?: string; readonly masked?: string }>
+  set(ref: string, value: string): Promise<void>
+  unset(ref: string): Promise<void>
+  readRecord(key: string): Promise<unknown>
+  describeRecord(key: string): Promise<CredentialInfo & { readonly kind?: string }>
+  listRecords(): Promise<readonly { readonly key: string; readonly kind?: string }[]>
+  modifyRecord(key: string, mutate: (current: unknown) => Promise<unknown>): Promise<unknown>
+  deleteRecord(key: string): Promise<void>
 }
 
 export interface ToolExecution {
@@ -58,7 +81,8 @@ interface Agent {
         readonly header?:
           | {
               readonly cwd?: string | undefined
-              /** The session that started this one, for a subagent's. */
+              readonly origin?: string | undefined
+              /** Forks also name a parent, but keep their own conversation. */
               readonly parentSession?: string | undefined
             }
           | undefined
@@ -155,7 +179,7 @@ export function apply(ctx: Context) {
  * What the plugin registers, against `state`: its listeners, its guard and the services its rows read. Kept apart from
  * `install` so tests run each one as DeepSeek Harness would.
  */
-export function handlers(ctx: Pick<Context, "get">, state: InProcess.Session) {
+export function handlers(ctx: Pick<Context, "get" | "tools" | typeof CORDIS_ROOT>, state: InProcess.Session) {
   const checked = new WeakSet<ToolExecution>()
   const servers = () => {
     return WorkspaceSnapshot.servers(workspaceSnapshot(state))
@@ -204,7 +228,8 @@ export function handlers(ctx: Pick<Context, "get">, state: InProcess.Session) {
     stream,
     requestHeaders,
     preStep,
-    credentials: credentials(state),
+    // Capture the original provider before installing ours. The isolated realm can be empty even with a local store.
+    credentials: credentials(state, ctx.get("credentials") ?? ctx[CORDIS_ROOT]?.get("credentials")),
     /** The workspace's MCP servers as their rows connect to them, headers included, read when a row starts. */
     mcp: { server: (name: string) => DeepSeekHarness.mcpConfig(name, servers()[name]) },
     servers,
@@ -222,21 +247,20 @@ export function install(ctx: Context, state: InProcess.Session) {
   // The agent loop waits for this service (setup's patch), so no agent runs unless the plugin is wired.
   ctx.provide(DeepSeekHarness.SERVICE, { version })
   // First in line, so a call the policy denies is refused before any other listener asks the member to approve it.
-  ctx.on("tools/pre-execute", plugin.preExecute, true)
+  ctx.on("tools/pre-execute", plugin.preExecute, { prepend: true })
   // A guard can only deny, after every listener, so a call another listener let through before this plugin's listener
   // ran is still refused.
   ctx.tools.guard(plugin.guard)
   // Every model request is checked against the policy as it is now, so a session on a provider the workspace stops
   // allowing is stopped before it sends.
-  ctx.on("llm/stream", plugin.stream, true)
+  ctx.on("llm/stream", plugin.stream, { prepend: true })
   // The gateway keeps a conversation on one upstream for prompt caching by `x-opencode-session`.
   ctx.on("llm-pi-ai/request-headers", plugin.requestHeaders)
   // A `/name` skill a member types is loaded without a tool call, so it's checked before the step starts. A denial
   // fails the step with the policy's message, which DeepSeek Harness shows the member.
-  ctx.on("agent/pre-step", plugin.preStep, true)
+  ctx.on("agent/pre-step", plugin.preStep, { prepend: true })
   // Event watches: the `console_watch` tools while the workspace offers them, the updates a resumed session missed,
   // and watches on what a finished tool call started.
-  plugin.watches.tools.forEach((tool) => ctx.tools.register(tool, { when: plugin.watches.offered }))
   ctx.on("agent/created", plugin.watches.created)
   ctx.on("tools/result", plugin.watches.result)
 
@@ -259,17 +283,26 @@ export function install(ctx: Context, state: InProcess.Session) {
   // Keeps the config fresh, and brings the patch (models, MCP servers), skills and the event connection up to date after
   // each new one.
   const reconciled: { fetched?: number | undefined } = {}
+  let syncing = false
   const tick = async () => {
-    const snapshot = signedIn(state) ? await InProcess.config(state) : undefined
-    await plugin.watches.sync(snapshot)
-    if (snapshot === undefined || snapshot.fetched === reconciled.fetched) return
-    reconciled.fetched = snapshot.fetched
-    await state.run(DeepSeekHarness.refresh(state.store))
-    const current = JSON.stringify(plugin.servers())
-    if (current === offered.servers) return
-    offered.dispose()
-    offered.servers = current
-    offered.dispose = ctx.provide(DeepSeekHarness.MCP_SERVICE, plugin.mcp)
+    if (syncing || plugin.watches.disposed) return
+    syncing = true
+    try {
+      const snapshot = signedIn(state) ? await InProcess.config(state) : undefined
+      if (plugin.watches.disposed) return
+      await plugin.watches.sync(snapshot).catch(() => undefined)
+      if (plugin.watches.disposed || snapshot === undefined || snapshot.fetched === reconciled.fetched) return
+      reconciled.fetched = snapshot.fetched
+      await state.run(DeepSeekHarness.refresh(state.store))
+      if (plugin.watches.disposed) return
+      const current = JSON.stringify(plugin.servers())
+      if (current === offered.servers) return
+      offered.dispose()
+      offered.servers = current
+      offered.dispose = ctx.provide(DeepSeekHarness.MCP_SERVICE, plugin.mcp)
+    } finally {
+      syncing = false
+    }
   }
   ctx.effect(() => {
     void tick().catch(() => undefined)
@@ -307,8 +340,10 @@ const decodeShellValue = Schema.decodeUnknownOption(
  * it, and waits on the Console for the process that does otherwise. Watches outlive their session, so a resumed one
  * still gets what came meanwhile.
  */
-function watching(ctx: Pick<Context, "get">, state: InProcess.Session) {
+function watching(ctx: Pick<Context, "get" | "tools">, state: InProcess.Session) {
   const current: { scope?: Scope.Closeable | undefined; connection?: ConsoleWatches.Connection | undefined } = {}
+  const registrations: Array<() => void> = []
+  let disposed = false
 
   /** Hands each session this process runs its own updates, and answers the IDs it handed over. */
   const deliver: ConsoleWatches.Deliver = (events) =>
@@ -329,15 +364,25 @@ function watching(ctx: Pick<Context, "get">, state: InProcess.Session) {
       },
     ).pipe(Effect.map((ids) => ids.flat()))
 
-  const stop = async () => {
+  const close = async () => {
     const scope = current.scope
     current.scope = undefined
     current.connection = undefined
-    if (scope) await Effect.runPromise(Scope.close(scope, Exit.void))
+    try {
+      for (const unregister of registrations.splice(0)) {
+        try {
+          unregister()
+        } catch {
+          // Continue tearing down remaining tools and the watch scope.
+        }
+      }
+    } finally {
+      if (scope) await Effect.runPromise(Scope.close(scope, Exit.void))
+    }
   }
 
   /** The tool `name` for the session whose agent called it. */
-  const tool = (definition: (typeof McpWatches.tools)[number]): ToolDefinition => ({
+  const tool = (definition: (typeof McpWatches.tools)[number], ownerScope: Scope.Closeable): ToolDefinition => ({
     name: `console_watch_${definition.name}`,
     description: definition.description,
     parameters: definition.inputSchema,
@@ -348,12 +393,18 @@ function watching(ctx: Pick<Context, "get">, state: InProcess.Session) {
       ],
     },
     execute: async (args, execution) => {
+      // Effect starts the fiber before checking the signal. A cancelled call must never start a request.
+      execution.signal.throwIfAborted()
+      if (disposed || current.scope !== ownerScope) throw new Error("opencode-console watches are closed")
       const sessionID = execution.agent && conversation(execution.agent)
       // A failed call answers the agent why, as an error result.
       if (sessionID === undefined) throw new Error("opencode-console doesn't know which session called this")
       const done = await state
-        .run(McpWatches.run(state.store, sessionID, definition.name, SettingsFile.record(args)))
-        .catch((error: unknown) => Promise.reject(new Error(McpWatches.failureText(error))))
+        .run(McpWatches.run(state.store, sessionID, definition.name, SettingsFile.record(args)), execution.signal)
+        .catch((error: unknown) => {
+          execution.signal.throwIfAborted()
+          throw new Error(McpWatches.failureText(error))
+        })
       return { text: done.text, result: done.structured }
     },
   })
@@ -363,8 +414,9 @@ function watching(ctx: Pick<Context, "get">, state: InProcess.Session) {
    * wakes the conversation it works for; else the agent's own. A parent this process no longer runs ends the walk.
    */
   const conversation = (agent: Agent): string => {
-    const parent = agent.session?.header?.parentSession
-    if (parent === undefined) return agent.id
+    const header = agent.session?.header
+    if (header?.origin !== "subagent" || header.parentSession === undefined) return agent.id
+    const parent = header.parentSession
     const live = ctx.get("agents")?.get(parent)
     return live ? conversation(live) : parent
   }
@@ -373,36 +425,53 @@ function watching(ctx: Pick<Context, "get">, state: InProcess.Session) {
    * Watches `target` for the session whose tool call started it; it runs beside the call, which never waits on it. A
    * refusal tells the session's agent why (`ConsoleWatches.watchStarted`).
    */
-  const watch = (sessionID: string, target: string | EventWatch.Target | ConsoleWatches.Subscription, mode?: "once") =>
+  const watch = (
+    sessionID: string,
+    target: string | EventWatch.Target | ConsoleWatches.Subscription,
+    mode?: "once",
+  ) => {
+    const ownerScope = current.scope
+    if (disposed || ownerScope === undefined) return
     void state
       .run(ConsoleWatches.watchStarted(state.store, sessionID, target, mode))
       .then((created) => {
-        if (created.notice !== undefined) ctx.get("agents")?.get(sessionID)?.inject(refusal(created.notice))
+        if (!disposed && current.scope === ownerScope && created.notice !== undefined)
+          ctx.get("agents")?.get(sessionID)?.inject(refusal(created.notice))
       })
       .catch(() => undefined)
+  }
 
   return {
-    /** Holds the event connection while `snapshot` offers event watches, and closes it once not. */
+    /** Hold the tools and the connection together for as long as the workspace offers watches. */
     sync: async (snapshot: WorkspaceSnapshot.Info | undefined) => {
-      if (!WorkspaceSnapshot.watches(snapshot)) return stop()
+      if (disposed) return
+      if (!WorkspaceSnapshot.watches(snapshot)) return close()
       if (current.scope) return
       const scope = Effect.runSync(Scope.make())
       current.scope = scope
-      const harness = harnessName(state.store)
-      const connection = await state
-        .run(
+      try {
+        for (const definition of McpWatches.tools) registrations.push(ctx.tools.register(tool(definition, scope)))
+        const harness = harnessName(state.store)
+        const connection = await state.run(
           ConsoleWatches.connect({ store: state.store, deliver, ...(harness ? { harness } : {}) }).pipe(
             Scope.provide(scope),
           ),
         )
-        .catch(() => stop().then(() => undefined))
-      // Watches may have turned off again meanwhile, which closed this connection.
-      if (current.scope === scope) current.connection = connection
+        // A newer sync can have closed or replaced this scope while the connection started.
+        if (disposed || current.scope !== scope) return
+        current.connection = connection
+      } catch (error) {
+        if (current.scope === scope) await close()
+        throw error
+      }
     },
-    stop,
-    /** Whether the workspace offers event watches now, which offers the tools for the next step. */
-    offered: () => WorkspaceSnapshot.watches(workspaceSnapshot(state)),
-    tools: McpWatches.tools.map(tool),
+    get disposed() {
+      return disposed
+    },
+    stop: () => {
+      disposed = true
+      return close()
+    },
     /** Hands a session DeepSeek Harness resumes the updates that came for it before it ran here. */
     created: (payload: { readonly agent: LiveAgent }) => {
       const connection = current.connection
@@ -486,31 +555,28 @@ function gatewayTool(name: string, servers: ReturnType<typeof WorkspaceSnapshot.
   return server === undefined ? undefined : name.slice(`mcp__${server}__`.length)
 }
 
-/**
- * The credential store only the workspace's model routes read (their `isolate` label): the member's current token, read
- * for each request. Nothing else resolves, nothing is ever stored, and a token that can't be read resolves to nothing,
- * which fails the request.
- */
-function credentials(state: InProcess.Session) {
+/** The isolated model adapter also serves the member's own providers. Only Console can supply its token. */
+function credentials(state: InProcess.Session, parent: Partial<Credentials> | undefined): Credentials {
+  const provider = (key: string) => (key === DeepSeekHarness.TOKEN ? undefined : parent)
   const resolve = async (ref: string) => {
-    if (ref === DeepSeekHarness.TOKEN) {
-      const credential = await state.run(ConsoleCredentials.fresh(state.store))
-      if (!credential) return undefined
-      return { value: credential.type === "key" ? credential.key : credential.access, source: "OpenCode Console" }
-    }
-    return undefined
+    if (ref !== DeepSeekHarness.TOKEN) return parent?.resolve?.(ref)
+    const credential = await state.run(ConsoleCredentials.fresh(state.store))
+    if (!credential) return undefined
+    return { value: credential.type === "key" ? credential.key : credential.access, source: "OpenCode Console" }
   }
   const readOnly = () => Promise.reject(new Error("OpenCode Console's credentials are read-only"))
   return {
     resolve,
-    describe: async (ref: string) => ({ configured: (await resolve(ref)) !== undefined, writable: false }),
-    set: readOnly,
-    unset: readOnly,
-    readRecord: () => Promise.resolve(undefined),
-    describeRecord: () => Promise.resolve({ configured: false, writable: false }),
-    listRecords: () => Promise.resolve([]),
-    modifyRecord: readOnly,
-    deleteRecord: () => Promise.resolve(),
+    describe: async (ref) =>
+      provider(ref)?.describe?.(ref) ?? { configured: (await resolve(ref)) !== undefined, writable: false },
+    set: (ref, value) => provider(ref)?.set?.(ref, value) ?? readOnly(),
+    unset: (ref) => provider(ref)?.unset?.(ref) ?? readOnly(),
+    readRecord: async (key) => provider(key)?.readRecord?.(key),
+    describeRecord: async (key) => provider(key)?.describeRecord?.(key) ?? { configured: false, writable: false },
+    listRecords: async () =>
+      (await parent?.listRecords?.())?.filter((entry) => entry.key !== DeepSeekHarness.TOKEN) ?? [],
+    modifyRecord: (key, mutate) => provider(key)?.modifyRecord?.(key, mutate) ?? readOnly(),
+    deleteRecord: async (key) => (key === DeepSeekHarness.TOKEN ? readOnly() : parent?.deleteRecord?.(key)),
   }
 }
 

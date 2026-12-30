@@ -236,7 +236,7 @@ function modelCompat(
 }
 
 function number(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined
 }
 
 /** A workspace MCP server as `@deepseek-ai/dsh-mcp-client` connects to it, headers included. */
@@ -281,8 +281,8 @@ export interface Where {
  *   `read`, `read_image`, `lsp` and `str_replace_editor`'s `view` → `read` (a file in a workspace skill's folder is
  *   that skill's `skill` check instead); `str_replace_editor`'s other commands → `edit`; `glob` and `grep`;
  * - `web_fetch` → `webfetch`, and `web_search` → `websearch` on each query;
- * - `subagent`, `subagent_fork`, `spawn_teammate`, `ralph` and `subagent_oar` → `subagent` on the agent they start,
- *   with their `cwd` needing `external_directory` outside the project; `workflow` starts subagents too;
+ * - `subagent`, `subagent_fork`, `ask_codex`, `ask_deepseek`, `spawn_teammate`, `ralph` and `subagent_oar` → `subagent`
+ *   on the agent they start. A `cwd` outside the project needs `external_directory`. `workflow` starts subagents too.
  * - `run_code`, `workflow`, `terminal_open`, `terminal_send` and `subagent_oar` (which starts another coding agent) run
  *   code no scanner can read, so they're checked as a shell command that can't be analyzed;
  * - `ask_user_question` → `question`; `working_directory`'s `cd` needs `external_directory` outside the project;
@@ -375,6 +375,8 @@ export async function checks(
     }
     case "subagent":
     case "subagent_fork":
+    case "ask_codex":
+    case "ask_deepseek":
     case "spawn_teammate":
     case "ralph":
       return [await subagent()]
