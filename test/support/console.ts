@@ -68,6 +68,8 @@ export function fakeConsole(
       readonly owners?: Record<string, string>
       readonly watching?: boolean
       readonly visibility?: "public" | "private"
+      /** Whether `serveConsole` closes the connection on artifact blob uploads instead of answering them. */
+      readonly dropUpload?: boolean
     }
   } = {},
 ) {
@@ -443,7 +445,16 @@ export function serveConsole(
     port: 0,
     hostname: "127.0.0.1",
     fetch: (request, bun) => {
-      if (new URL(request.url).pathname !== "/console/api/event-watches/stream") return console.handle(request)
+      const pathname = new URL(request.url).pathname
+      if (
+        input.artifacts?.dropUpload === true &&
+        request.method === "PUT" &&
+        /^\/console\/api\/artifacts\/blobs\/[0-9a-f]{64}$/.test(pathname)
+      ) {
+        void server.stop(true)
+        return new Response(null, { status: 503 })
+      }
+      if (pathname !== "/console/api/event-watches/stream") return console.handle(request)
       if (stream.refuse) return new Response("Upgrade Required", { status: 426 })
       console.state.requests.push({ url: request.url, headers: request.headers, body: {}, redirect: request.redirect })
       return bun.upgrade(request, { data: upgrades.count++ }) ? undefined : new Response(null, { status: 400 })

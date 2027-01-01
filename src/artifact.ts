@@ -5,7 +5,7 @@ import { createHash } from "node:crypto"
 import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { Data, Effect, Option, Schema } from "effect"
-import { HttpClientResponse } from "effect/http"
+import { HttpClientError, HttpClientResponse } from "effect/http"
 import { ArtifactApp } from "./artifact-app"
 import { ConsoleClient } from "./console-client"
 import { Contract } from "./contract"
@@ -452,12 +452,87 @@ function call(
   notFound?: string,
 ) {
   return ConsoleClient.send(credential, method, path, body).pipe(
+    Effect.mapError((error) =>
+      error instanceof HttpClientError.HttpClientError && error.reason._tag === "TransportError"
+        ? new Failed({
+            message: transportFailure(error.reason, method === "PUT" && path.startsWith("/api/artifacts/blobs/")),
+          })
+        : error,
+    ),
     Effect.flatMap((response) =>
       response.status < 300
         ? Effect.succeed(response)
         : refused(response, method, slug, notFound, /^\/api\/artifacts\/[^/]+\/(secrets|logs)\b/.test(path)),
     ),
   )
+}
+
+/** The message for a request whose connection failed before OpenCode Console answered. */
+export function transportFailure(error: HttpClientError.TransportError, resume: boolean) {
+  const cause = causeText(error.cause)
+  const retry = resume
+    ? "check your network or proxy and try again. Files already uploaded are kept, so share again to resume."
+    : "check your network or proxy and try again."
+  return `${stripUrlSecrets(error.message)}${cause === undefined ? "" : `: ${cause}`}. OpenCode Console didn't answer (no HTTP status); ${retry}`
+}
+
+function causeText(cause: unknown): string | undefined {
+  const details: Array<{
+    readonly code?: string | undefined
+    readonly name?: string | undefined
+    readonly message?: string | undefined
+  }> = []
+  const seen = new Set<object>()
+  const visit = (value: unknown, depth: number) => {
+    if (depth > 5 || typeof value !== "object" || value === null || seen.has(value)) return
+    seen.add(value)
+    const detail = causeDetail(value)
+    if (detail !== undefined) details.push(detail)
+    if ("cause" in value) visit(value.cause, depth + 1)
+    if ("errors" in value && Array.isArray(value.errors)) for (const item of value.errors) visit(item, depth + 1)
+  }
+  visit(cause, 0)
+  if (details.length === 0) return typeof cause === "string" ? cleanCause(cause) : undefined
+  const first = details[0]!
+  const code = first.code?.trim()
+  const message = first.message?.trim()
+  const name = first.name !== undefined && first.name !== "Error" && first.name !== "TypeError" ? first.name : undefined
+  const named = (text: string) => (name === undefined || text.includes(name) ? text : `${name}: ${text}`)
+  const text =
+    message === undefined || message === ""
+      ? (code ?? name)
+      : code !== undefined && !message.toUpperCase().includes(code.toUpperCase())
+        ? named(`${code}: ${message}`)
+        : named(message)
+  return text === undefined ? undefined : cleanCause(text)
+}
+
+function causeDetail(value: object) {
+  const code = "code" in value && typeof value.code === "string" && value.code !== "" ? value.code : undefined
+  const message =
+    "message" in value && typeof value.message === "string" && value.message !== "" ? value.message : undefined
+  const name = "name" in value && typeof value.name === "string" && value.name !== "" ? value.name : undefined
+  if (code === undefined && (message === undefined || message.toLowerCase() === "fetch failed")) return undefined
+  return { code, name, message }
+}
+
+function cleanCause(text: string) {
+  const firstLine = text.split(/\r?\n/, 1)[0] ?? ""
+  return stripUrlSecrets(firstLine)
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 REDACTED")
+    .replace(
+      /\b([A-Za-z0-9_-]*(?:token|secret|password|api[-_]?key)[A-Za-z0-9_-]*)\s*([:=])\s*[^\s,;]+/gi,
+      "$1$2REDACTED",
+    )
+    .replace(/\s+/g, " ")
+    .replace(/\s*For more information.*$/i, "")
+    .trim()
+    .replace(/[.?!]+$/, "")
+    .slice(0, 180)
+}
+
+function stripUrlSecrets(text: string) {
+  return text.replace(/\bhttps?:\/\/[^\s"'<>)]+/gi, (url) => url.replace(/\/\/[^/@\s]*@/, "//").replace(/[?#].*$/, ""))
 }
 
 function refused(
