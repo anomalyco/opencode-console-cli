@@ -18,7 +18,7 @@ import { WorkspaceSync } from "./workspace-sync"
 export interface Session {
   readonly store: ConsoleStore.Info
   /** Runs a Console request as this CLI, from the agent's process. */
-  readonly run: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) => Promise<A>
+  readonly run: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>, signal?: AbortSignal) => Promise<A>
 }
 
 export function session(
@@ -28,11 +28,12 @@ export function session(
   const stand = input.fetch
   return {
     store: input.store ?? ConsoleStore.make(),
-    run: (effect) =>
+    run: (effect, signal) =>
       Effect.runPromise(
         stand
           ? effect.pipe(Effect.provide(layer), Effect.provideService(FetchHttpClient.Fetch, stand))
           : effect.pipe(Effect.provide(layer)),
+        { signal },
       ),
   }
 }
